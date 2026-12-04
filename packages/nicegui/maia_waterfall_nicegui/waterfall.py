@@ -1,92 +1,98 @@
 import base64
-import inspect
+import dataclasses
+import logging
+import os
 import typing
+from dataclasses import dataclass
 
+import nicegui
 import numpy as np
 from nicegui import binding, ui
 
+logger = logging.getLogger("maia_waterfall_nicegui.waterfall")
+logger.setLevel(os.environ.get("NICEGUI_MAIA_WATERFALL_LOG_LEVEL", "INFO"))
+logger.propagate = False
+_console_handler = logging.StreamHandler()
+_console_handler.setLevel(logging.DEBUG)
+logger.addHandler(_console_handler)
 
-class Waterfall(ui.element, component="components/waterfall.js"):
-    averaging_count = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("averaging-count", value)
-    )
-    colormap = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("colormap", value)
-    )
-    max_db = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("max-db", value)
-    )
-    min_db = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("min-db", value)
-    )
-    num_freq_samples = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("num-freq-samples", value)
-    )
-    num_time_samples = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("num-time-samples", value)
-    )
-    spectrum_visible = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("spectrum-visible", value)
-    )
-    toolbar_height = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("toolbar-height", value)
-    )
-    waterfall_visible = binding.BindableProperty(
-        on_change=lambda sender, value: typing.cast(
-            typing.Self, sender
-        )._handle_attr_change("waterfall-visible", value)
+
+@dataclass
+class PropsField:
+    prop: str
+
+
+@dataclass
+class BindablePropsBase:
+    """Base class for binding dataclass attributes into ui.element props.
+
+    Inherit from this class in another dataclass to define the attributes/
+    init arguments, and then inherit that argument dataclass along with
+    *and before* ui.element to create a custom Element with bindable attributes
+    attached to props.
+
+    Prop names corresponding to attribute names are taken to be the attribute
+    name with "_" replaced by "-" by default. To choose the prop name manually,
+    annotate the dataclass field with a `PropsField` object where its `prop`
+    attribute is set to the desired prop name:
+
+    ```
+    @dataclass(kw_only=True)
+    class WaterfallArgs(BindablePropsBase):
+        max_db: Annotated[float, PropsField(prop="waterfall-max-db")] = 3
+    ```
+
+    """
+
+    # Dataclasses take over the __init__ arguments, so we need to pass through
+    # the arguments that can be passed to a ui.element
+    tag: dataclasses.InitVar[str | None] = None
+    _client: dataclasses.InitVar[nicegui.client.Client | None] = dataclasses.field(
+        default=None, kw_only=True
     )
 
-    def __init__(
-        self,
-        num_freq_samples: int = 4096,
-        num_time_samples: int = 512,
-        *,
-        waterfall_visible: bool = True,
-        **kwargs,
-    ) -> None:
-        super().__init__()
-        self._center_freq_hz = None
-        self._sample_rate_hz = None
-        self._spectrum_rate_hz = None
+    def __post_init__(self, tag, _client) -> None:
+        super().__init__(tag, _client=_client)
         # set event handlers and default values for descriptor attributes defined above
         # (initial values can be provided as __init__ arguments)
-        for attr, obj in inspect.getmembers_static(self):
-            if isinstance(obj, binding.BindableProperty):
-                attr_prop = attr.replace("_", "-")
-                self.on(
-                    f"update:{attr_prop}",
-                    lambda e, attr=attr: self._handle_client_attr_change(attr, e.args),
-                )
-                init_arg = kwargs.get(attr, locals().get(attr, None))
-                setattr(self, attr, init_arg)
-                self._props.set_optional(attr_prop, init_arg)
+        for attr, attr_prop in self.iter_field_props():
+            self.on(
+                f"update:{attr_prop}",
+                lambda e, attr=attr: self._handle_client_attr_change(attr, e.args),
+                throttle=0.1,
+            )
+            self._props.set_optional(attr_prop, getattr(self, attr))
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+        # Define bindable properties according to cls.attr_props_map
+        for attr, attr_prop in cls.iter_field_props():
+            property = binding.BindableProperty(
+                on_change=lambda sender, value, attr_prop=attr_prop: typing.cast(
+                    typing.Self, sender
+                )._handle_attr_change(attr_prop, value)
+            )
+            property.__set_name__(cls, name=attr)
+            setattr(cls, attr, property)
+
+    @classmethod
+    def iter_field_props(cls):
+        for field in dataclasses.fields(cls):
+            attr = field.name
+            attr_prop = attr.replace("_", "-")
+            for annotation in getattr(field.type, "__metadata__", ()):
+                if isinstance(annotation, PropsField):
+                    attr_prop = annotation.prop
+            yield attr, attr_prop
 
     def _handle_attr_change(self, attr_prop, value):
-        print(f"Setting {attr_prop} to {value}")
+        logger.debug(f"Setting {attr_prop} to {value}")
         self._props[attr_prop] = value
 
     def _handle_client_attr_change(self, attr, value):
-        # with self.props.suspend_updates():
-        #     setattr(self, attr, value)
+        logger.debug(f"Client changed {attr} to {value}")
         setattr(self, attr, value)
-        # setattr(self, "___" + attr, value)
 
     def bind_attr(
         self,
@@ -138,81 +144,58 @@ class Waterfall(ui.element, component="components/waterfall.js"):
         return self
 
     def bind_all_to(self, target_object, forward=None, strict=None):
-        for attr, obj in inspect.getmembers_static(self):
-            if isinstance(obj, binding.BindableProperty):
-                self.bind_attr_to(
-                    attr, target_object, attr, forward=forward, strict=strict
+        for attr, _attr_prop in self.iter_field_props():
+            self.bind_attr_to(attr, target_object, attr, forward=forward, strict=strict)
+        return self
+
+
+@dataclass(kw_only=True)
+class WaterfallArgs(BindablePropsBase):
+    """Waterfall arguments/attributes bound to corresponding props"""
+
+    averaging_count: int = 1
+    center_freq_hz: float = 0.0
+    colormap: str = "turbo"
+    max_db: float = 3.0
+    min_db: float = -40
+    num_freq_samples: int = 4096
+    num_time_samples: int = 512
+    sample_rate_hz: float = 10e6
+    spectrum_rate_hz: float | None = None
+    spectrum_visible: bool = False
+    waterfall_visible: bool = True
+
+
+class WaterfallBase(
+    ui.element,
+    default_classes="fit col",
+    default_style="min-height: inherit; max-height: 0px",
+):
+    """Base class for shared Waterfall element functionality"""
+
+    def __init_subclass__(cls, *, component_extras: list | None = None, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+        # Add paths to be able to load extra files required by the main
+        # component .js
+        if cls.component is None:
+            return
+        if component_extras is None:
+            component_extras = []
+        hash = cls.component.key.split("/")[0]
+        for component_extra in component_extras:
+            key = f"{hash}/{component_extra}"
+            if key not in nicegui.dependencies.js_components:
+                component = nicegui.dependencies.JsComponent(
+                    key=key,
+                    name=f"{cls.component.name}_{component_extra}",
+                    path=cls.component.path.parent / component_extra,
                 )
-        return self
-
-    def update_from_props(self):
-        self.run_method("update_from_props")
-
-    def get(self, attr, default=None):
-        return getattr(self, attr, default)
-
-    def set(self, attr, value):
-        """Set given attribute to `value` and update the client"""
-        setattr(self, attr, value)
-        self.update_from_props()
-        return self
-
-    def set_freq_samprate(
-        self, center_freq_hz: float | None = None, sample_rate_hz: float | None = None
-    ) -> None:
-        """Set the frequency axis (center and bandwidth) of the waterfall display.
-
-        Parameters
-        ----------
-        center_freq_hz : float | None
-            Center frequency of the provided spectrum, in Hertz. This value will
-            set the center of the displayed frequency axis. If None, the current
-            value is maintained.
-
-        sample_rate_hz : float | None
-            Sample rate from which the spectrum was calculated, in Hertz. This value
-            set the bandwidth of the displayed frequency axis. If None, the current
-            value is maintained.
-
-        """
-        if center_freq_hz is None:
-            center_freq_hz = self._center_freq_hz
-        if sample_rate_hz is None:
-            sample_rate_hz = self._sample_rate_hz
-        if (center_freq_hz != self._center_freq_hz) or (
-            sample_rate_hz != self._sample_rate_hz
-        ):
-            payload = {
-                "center_freq_hz": center_freq_hz if not None else 0,
-                "sample_rate_hz": sample_rate_hz if not None else 1000000,
-            }
-            self.run_method("set_freq_samprate", payload)
-            self._center_freq_hz = center_freq_hz
-            self._sample_rate_hz = sample_rate_hz
-
-    def set_spectrum_rate(self, spectrum_rate_hz: float) -> None:
-        """Set the rate at which spectra are drawn to the waterfall display.
-
-        Parameters
-        ----------
-        spectrum_rate_hz : float | None
-            Rate at which individual spectra are provided and should be displayed,
-            in Hertz. If None, the current value is maintained.
-
-        """
-        if spectrum_rate_hz != self._spectrum_rate_hz:
-            payload = {
-                "spectrum_rate_hz": spectrum_rate_hz,
-            }
-            self.run_method("set_spectrum_rate", payload)
-            self._spectrum_rate_hz = spectrum_rate_hz
+                nicegui.dependencies.js_components[component.key] = component
 
     def put_spectrum(
         self,
         linear_spectrum: np.ndarray[tuple[int, int], np.dtype[np.generic]],
-        spectrum_rate_hz: float | None = None,
-        center_freq_hz: float | None = None,
-        sample_rate_hz: float | None = None,
     ):
         """Add a spectrum line or lines to the waterfall display.
 
@@ -225,26 +208,7 @@ class Waterfall(ui.element, component="components/waterfall.js"):
             to decibels for display. Note that all values will be converted to
             32-bit floating point.
 
-        spectrum_rate_hz : float | None
-            Rate at which individual spectra are provided and should be displayed,
-            in Hertz. If None, the current value is maintained.
-
-        center_freq_hz : float | None
-            Center frequency of the provided spectrum, in Hertz. This value will
-            set the center of the displayed frequency axis. If None, the current
-            value is maintained.
-
-        sample_rate_hz : float | None
-            Sample rate from which the spectrum was calculated, in Hertz. This value
-            set the bandwidth of the displayed frequency axis. If None, the current
-            value is maintained.
-
         """
-        if spectrum_rate_hz is not None:
-            self.set_spectrum_rate(spectrum_rate_hz)
-        self.set_freq_samprate(
-            center_freq_hz=center_freq_hz, sample_rate_hz=sample_rate_hz
-        )
         spec_f32 = np.ascontiguousarray(linear_spectrum, dtype="<f4")
         if len(spec_f32.shape) == 1:
             spectra = [spec_f32]
@@ -257,3 +221,30 @@ class Waterfall(ui.element, component="components/waterfall.js"):
                 "shape": spec.shape,
             }
             self.run_method("put_spectrum", payload)
+
+
+class Waterfall(
+    WaterfallArgs,
+    WaterfallBase,
+    component="components/waterfall.js",
+    component_extras=["_Waterfall.js"],
+):
+    """Waterfall element without built-in toolbar or controls"""
+
+
+@dataclass(kw_only=True)
+class WaterfallWithToolbarArgs(
+    WaterfallArgs,
+):
+    """WaterfallWithToolbar arguments/attributes bound to corresponding props"""
+
+    toolbar_height: float = 40
+
+
+class WaterfallWithToolbar(
+    WaterfallWithToolbarArgs,
+    WaterfallBase,
+    component="components/waterfall_with_toolbar.js",
+    component_extras=["_Waterfall.js"],
+):
+    """Waterfall element with built-in toolbar providing display controls"""

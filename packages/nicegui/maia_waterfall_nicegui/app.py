@@ -1,13 +1,24 @@
 import asyncio
+import logging
+import os
 import queue
 
 import numpy as np
 from nicegui import app, background_tasks, native, ui
 
-from maia_waterfall_nicegui import Waterfall
+from maia_waterfall_nicegui import WaterfallWithToolbar
+
+logger = logging.getLogger("maia_waterfall_nicegui.app")
+logger.setLevel(os.environ.get("NICEGUI_MAIA_WATERFALL_LOG_LEVEL", "INFO"))
+logger.propagate = False
+_console_handler = logging.StreamHandler()
+_console_handler.setLevel(logging.DEBUG)
+logger.addHandler(_console_handler)
 
 
 class PlayWaterfallButton(ui.button):
+    """Button to play/pause sending spectra to the Waterfall element"""
+
     def __init__(self, *args, icon="play_arrow", **kwargs) -> None:
         self._task_queue = queue.Queue(1)
         super().__init__(*args, icon="play_arrow", **kwargs)
@@ -56,7 +67,7 @@ def root() -> None:
             kwargs["num_freq_samples"] = num_freq_samples
         if num_time_samples is not None:
             kwargs["num_time_samples"] = num_time_samples
-        with Waterfall(**kwargs).bind_all_to(
+        with WaterfallWithToolbar(**kwargs).bind_all_to(
             app.storage.user["waterfall"]
         ) as waterfall:
             PlayWaterfallButton().props("dense round")
@@ -74,35 +85,34 @@ def root() -> None:
         return waterfall
 
     waterfall = make_waterfall()
-    print(waterfall.props)
+    logger.debug(f"Initial waterfall props: {waterfall.props}")
     if len(app.storage.user["waterfall"].change_handlers) < 2:
-        app.storage.user["waterfall"].on_change(lambda e: print(e.sender))
+        app.storage.user["waterfall"].on_change(
+            lambda e: logger.debug(f"Stored waterfall state: {e.sender}")
+        )
     background_tasks.create(test_change(waterfall))
 
 
 async def test_change(waterfall):
     await asyncio.sleep(5)
     waterfall.spectrum_visible = not waterfall.spectrum_visible
-    # waterfall.update_from_props()
+    waterfall.center_freq_hz = 5e6
 
 
 async def play_spectra(waterfall) -> None:
+    waterfall.spectrum_rate_hz = 10
+    waterfall.sample_rate_hz = 10e6
+    waterfall.center_freq_hz = None
     rng = np.random.default_rng()
     while not app.is_stopped:
         # await asyncio.sleep(1.0)
         # for n in range(10):
         #     waterfall.put_spectrum(
         #         rng.normal(scale=1e-1, size=2048) ** 2,
-        #         spectrum_rate_hz=10,
-        #         sample_rate_hz=10e6,
-        #         center_freq_hz=None,
         #     )
         await asyncio.sleep(0.1)
         waterfall.put_spectrum(
             rng.normal(scale=1e-1, size=2048) ** 2,
-            spectrum_rate_hz=10,
-            sample_rate_hz=10e6,
-            center_freq_hz=None,
         )
 
 
@@ -110,7 +120,7 @@ def main(reload=False):
     ui.run(
         port=native.find_open_port(),
         reload=reload,
-        storage_secret="THIS_UUID_LACKS_ENTROPY",
+        storage_secret="maia-waterfall-nicegui-demo-app-secret-mpIMYOdUJQ",
         uvicorn_reload_includes="*.py,components/*.css,components/*.js",
     )
 

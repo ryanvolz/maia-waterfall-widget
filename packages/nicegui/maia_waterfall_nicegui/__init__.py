@@ -5,6 +5,6 @@ try:
 except importlib.metadata.PackageNotFoundError:
     __version__ = "unknown"
 
-from .waterfall import Waterfall
+from .waterfall import Waterfall, WaterfallWithToolbar
 
-__all__ = ["Waterfall"]
+__all__ = ["Waterfall", "WaterfallWithToolbar"]
