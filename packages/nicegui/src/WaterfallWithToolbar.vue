@@ -19,42 +19,6 @@ const toolbarHeight = defineModel("toolbarHeight", { type: Number, default: 40 }
 const toolbarMaxHeight = defineModel("toolbarMaxHeight", { type: Number, default: 40 });
 const waterfallVisible = defineModel("waterfallVisible", { type: Boolean });
 
-// const props = defineProps({
-//     // Normal props that are only set by the parent
-//     rangeMaxDb: { type: Number, default: 10 },
-//     rangeMinDb: { type: Number, default: -150 },
-//     toolbarMaxHeight: { type: Number, default: 40 },
-
-//     // Props for "model" values (there is an accompanying emit when changed)
-//     // We use these and define the emits manually instead of using defineModel()
-//     // because most of these are already defined as local state in the
-//     // `waterfall` object and this way we don't have to have duplicate local
-//     // state variables to manage and keep in sync.
-//     toolbarHeight: { type: Number, default: 40 },
-
-//     // Props belonging to the underlying Waterfall component
-//     averagingCount: Number,
-//     colormap: String,
-//     maxDb: Number,
-//     minDb: Number,
-//     numFreqSamples: { type: Number, required: true },
-//     numTimeSamples: { type: Number, required: true },
-//     spectrumVisible: Boolean,
-//     waterfallVisible: Boolean,
-// });
-
-// const emit = defineEmits([
-//     "update:averaging-count",
-//     "update:colormap",
-//     "update:max-db",
-//     "update:min-db",
-//     "update:num-freq-samples",
-//     "update:num-time-samples",
-//     "update:spectrum-visible",
-//     "update:toolbar-height",
-//     "update:waterfall-visible"
-// ]);
-
 const averagingCountNonlinear = computed({
     get() {
         return Math.pow(averagingCount.value, 1 / 3)

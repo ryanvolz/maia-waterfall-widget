@@ -44,7 +44,7 @@ const update_from_props = () => {
 // Set initial local values from props and react to updates
 watchEffect(update_from_props);
 
-// The waterfall object emits all of these on the canvas when values change
+// We emit these in response to native events captured from the waterfall canvas
 const emit = defineEmits([
     "update:averaging-count",
     "update:center-freq-hz",
@@ -86,15 +86,13 @@ defineExpose({ put_spectrum, waterfall });
 <template>
     <div class="column no-wrap">
         <canvas class="fit col" :id="waterfallCanvasId" v-resize-observer:1000="handle_canvas_resize"
-            @AveragingCount="$emit('update:averaging-count', $event.detail); console.log(`ac ${$event.detail}`)"
-            @CenterFreqHz="$emit('update:center-freq-hz', $event.detail); console.log(`cf ${$event.detail}`)"
-            @Colormap="$emit('update:colormap', $event.detail); console.log(`cm ${$event.detail}`)"
-            @MaxDb="$emit('update:max-db', $event.detail); console.log(`mx ${$event.detail}`)"
-            @MinDb="$emit('update:min-db', $event.detail); console.log(`mn ${$event.detail}`)"
-            @SampleRateHz="$emit('update:sample-rate-hz', $event.detail); console.log(`sr ${$event.detail}`)"
-            @SpectrumVisible="$emit('update:spectrum-visible', $event.detail); console.log(`sv ${$event.detail}`)"
-            @UpdateRateHz="$emit('update:spectrum-rate-hz', $event.detail); console.log(`ur ${$event.detail}`)"
-            @WaterfallVisible="$emit('update:waterfall-visible', $event.detail); console.log(`wv ${$event.detail}`)"
+            @AveragingCount="$emit('update:averaging-count', $event.detail)"
+            @CenterFreqHz="$emit('update:center-freq-hz', $event.detail)"
+            @Colormap="$emit('update:colormap', $event.detail)" @MaxDb="$emit('update:max-db', $event.detail)"
+            @MinDb="$emit('update:min-db', $event.detail)" @SampleRateHz="$emit('update:sample-rate-hz', $event.detail)"
+            @SpectrumVisible="$emit('update:spectrum-visible', $event.detail)"
+            @UpdateRateHz="$emit('update:spectrum-rate-hz', $event.detail)"
+            @WaterfallVisible="$emit('update:waterfall-visible', $event.detail)"
             :style="'user-select: none; -webkit-user-select: none; -ms-user-select: none'" />
     </div>
 </template>
