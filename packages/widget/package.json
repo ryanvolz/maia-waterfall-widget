@@ -4,8 +4,8 @@
   "private": true,
   "license": "MIT OR Apache-2.0",
   "scripts": {
-    "dev": "vite build --watch",
-    "build": "vite build"
+    "build": "vite build",
+    "watch": "vite build --watch"
   },
   "type": "module",
   "devDependencies": {

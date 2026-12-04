@@ -105,7 +105,12 @@ cwd = "examples"
 description = "Open example notebook demonstrating maia_waterfall_widget"
 
 [feature.widget-dev.dependencies]
+jupyterlab = "*"
 maia-waterfall-js = { path = "packages/js" }
+pillow = "*"
+
+[feature.widget-dev.pypi-dependencies]
+maia-waterfall-widget = { path = "packages/widget", editable = true}
 
 [feature.widget-dev.dev]
 maia-waterfall-widget = { path = "packages/widget" }
@@ -116,7 +121,7 @@ cwd = "packages/widget"
 description = "Update widget package-lock.json"
 
 [feature.widget-dev.tasks.build-widget-js]
-cmd = "npm install && npm link maia-waterfall && npm run build"
+cmd = "npm install && npm link maia-waterfall-web && npm run build"
 cwd = "packages/widget"
 description = "Bundle maia-waterfall-widget javascript module"
 
@@ -124,3 +129,9 @@ description = "Bundle maia-waterfall-widget javascript module"
 cmd = "uv build --out-dir dist packages/widget"
 depends-on = ["build-widget-js"]
 description = "Build maia-waterfall-widget wheel and sdist"
+
+[feature.widget-dev.tasks.widget-dev]
+cmd = "npm run watch & jupyter lab ../../examples/example.ipynb"
+cwd = "packages/widget"
+depends-on = ["build-widget-js"]
+description = "Run Widget example notebook in live development mode"

@@ -5,6 +5,7 @@ maia_waterfall is a collection of packages for displaying a spectral waterfall o
 ## Packages
 
 - [maia-waterfall-js](packages/js): WebAssembly library and its Javascript wrapper
+- [maia-waterfall-nicegui](packages/nicegui): Waterfall elements (Vue components) for use in NiceGUI apps
 - [maia-waterfall-widget](packages/widget): Python [anywidget](https://anywidget.dev/) for use in Jupyter and Marimo notebooks
 
 ## Development
@@ -12,10 +13,10 @@ maia_waterfall is a collection of packages for displaying a spectral waterfall o
 We recommend using [pixi](https://pixi.prefix.dev) for development.
 It will automatically manage virtual environments and dependencies for you.
 
-To install the package from source and run the example Jupyter notebook:
+To install the package from source and run the example NiceGUI Waterfall app:
 
 ```sh
-pixi run example-widget
+pixi run nicegui-app
 ```
 
 To activate a test environment containing the conda packages:
@@ -23,9 +24,22 @@ To activate a test environment containing the conda packages:
 pixi shell
 ```
 
+To update dependencies and lockfiles:
+```sh
+pixi update
+pixi run cargo-update
+pixi run lock-update-nicegui
+pixi run lock-update-widget
+```
+
 To build conda packages that will be placed in the `dist/` directory:
 ```sh
 pixi publish --target-dir dist
+```
+
+To build `maia_waterfall_nicegui` Python wheel and sdist that will be placed in the `dist/` directory:
+```sh
+pixi run build-nicegui-wheel
 ```
 
 To build `maia_waterfall_widget` Python wheel and sdist that will be placed in the `dist/` directory:
@@ -36,13 +50,6 @@ pixi run build-widget-wheel
 To publish the `maia-waterfall` Javascript package to npm:
 ```sh
 pixi run npm-publish
-```
-
-To update dependencies and lockfiles:
-```sh
-pixi update
-pixi run cargo-update
-pixi run lock-update-widget
 ```
 
 ## License
