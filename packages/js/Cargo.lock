@@ -115,7 +115,7 @@ dependencies = [
 [[package]]
 name = "maia-json"
 version = "0.6.0"
-source = "git+file:///home/rvolz/repos/maia-sdr?branch=waterfall-custom#cc77d959a1d04c5a693567450e5e4b43f0cbbfba"
+source = "git+https://github.com/ryanvolz/maia-sdr.git?branch=waterfall-custom#cc77d959a1d04c5a693567450e5e4b43f0cbbfba"
 dependencies = [
  "serde",
 ]
@@ -123,7 +123,7 @@ dependencies = [
 [[package]]
 name = "maia-wasm"
 version = "0.7.1"
-source = "git+file:///home/rvolz/repos/maia-sdr?branch=waterfall-custom#cc77d959a1d04c5a693567450e5e4b43f0cbbfba"
+source = "git+https://github.com/ryanvolz/maia-sdr.git?branch=waterfall-custom#cc77d959a1d04c5a693567450e5e4b43f0cbbfba"
 dependencies = [
  "console_error_panic_hook",
  "git-version",
