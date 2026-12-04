@@ -60,43 +60,16 @@ def root() -> None:
             "num_time_samples": 250,
         }
 
-    @ui.refreshable
-    def make_waterfall(num_freq_samples=None, num_time_samples=None):
-        kwargs = app.storage.user["waterfall"]
-        if num_freq_samples is not None:
-            kwargs["num_freq_samples"] = num_freq_samples
-        if num_time_samples is not None:
-            kwargs["num_time_samples"] = num_time_samples
-        with WaterfallWithToolbar(**kwargs).bind_all_to(
-            app.storage.user["waterfall"]
-        ) as waterfall:
-            PlayWaterfallButton().props("dense round")
-            ui.button(
-                "Refresh",
-                on_click=lambda e: make_waterfall.refresh(
-                    num_freq_samples=waterfall.num_freq_samples,
-                    num_time_samples=waterfall.num_time_samples,
-                ),
-            )
-            ui.button(
-                "Reload",
-                on_click=ui.navigate.reload,
-            )
-        return waterfall
+    with WaterfallWithToolbar(**app.storage.user["waterfall"]).bind_all_to(
+        app.storage.user["waterfall"]
+    ) as waterfall:
+        PlayWaterfallButton().props("dense round")
 
-    waterfall = make_waterfall()
     logger.debug(f"Initial waterfall props: {waterfall.props}")
     if len(app.storage.user["waterfall"].change_handlers) < 2:
         app.storage.user["waterfall"].on_change(
             lambda e: logger.debug(f"Stored waterfall state: {e.sender}")
         )
-    background_tasks.create(test_change(waterfall))
-
-
-async def test_change(waterfall):
-    await asyncio.sleep(5)
-    waterfall.spectrum_visible = not waterfall.spectrum_visible
-    waterfall.center_freq_hz = 5e6
 
 
 async def play_spectra(waterfall) -> None:
