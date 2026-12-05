@@ -1,7 +1,10 @@
 <script setup>
+import { useQuasar } from "quasar";
 import { computed, ref, useTemplateRef, watch } from "vue";
 
 import Waterfall from "./Waterfall.vue";
+
+const $q = useQuasar();
 
 const averagingCount = defineModel("averagingCount", { type: Number });
 const centerFreqHz = defineModel("centerFreqHz", { type: Number });
@@ -18,6 +21,26 @@ const spectrumVisible = defineModel("spectrumVisible", { type: Boolean });
 const toolbarHeight = defineModel("toolbarHeight", { type: Number, default: 40 });
 const toolbarMaxHeight = defineModel("toolbarMaxHeight", { type: Number, default: 40 });
 const waterfallVisible = defineModel("waterfallVisible", { type: Boolean });
+
+// Update waterfall configuration from session storage if available
+if ($q.sessionStorage.hasItem("rangeMaxDb")) {
+    rangeMaxDb.value = $q.sessionStorage.getItem("rangeMaxDb");
+}
+if ($q.sessionStorage.hasItem("rangeMinDb")) {
+    rangeMinDb.value = $q.sessionStorage.getItem("rangeMinDb");
+}
+if ($q.sessionStorage.hasItem("toolbarHeight")) {
+    toolbarHeight.value = $q.sessionStorage.getItem("toolbarHeight");
+}
+if ($q.sessionStorage.hasItem("toolbarMaxHeight")) {
+    toolbarMaxHeight.value = $q.sessionStorage.getItem("toolbarMaxHeight");
+}
+
+// Persist waterfall configuration to session storage when it changes
+watch(rangeMaxDb, (newVal) => $q.sessionStorage.setItem("rangeMaxDb", newVal));
+watch(rangeMinDb, (newVal) => $q.sessionStorage.setItem("rangeMinDb", newVal));
+watch(toolbarHeight, (newVal) => $q.sessionStorage.setItem("toolbarHeight", newVal));
+watch(toolbarMaxHeight, (newVal) => $q.sessionStorage.setItem("toolbarMaxHeight", newVal));
 
 const averagingCountNonlinear = computed({
     get() {
@@ -47,10 +70,8 @@ const waterfallRefreshCounter = ref(0);
 const forceRerender = () => {
     waterfallRefreshCounter.value += 1;
 }
-watch(numFreqSamples, forceRerender);
-watch(numTimeSamples, forceRerender);
-
-watch(centerFreqHz, (newVal) => { console.log(newVal) });
+watch(numFreqSamples, forceRerender, { flush: "post" });
+watch(numTimeSamples, forceRerender, { flush: "post" });
 
 const waterfallRef = useTemplateRef("waterfall");
 
@@ -62,15 +83,15 @@ defineExpose({ put_spectrum });
 </script>
 
 <template>
-    <q-splitter :model-value="toolbarHeight" horizontal reverse unit="px" :limits="[0, toolbarMaxHeight]"
+    <q-splitter v-model="toolbarHeight" horizontal reverse unit="px" :limits="[0, toolbarMaxHeight]"
         before-class="column no-wrap">
         <template #before>
             <Waterfall ref="waterfall" :key="waterfallRefreshCounter" class="fit col"
                 v-model:center-freq-hz="centerFreqHz" v-model:sample-rate-hz="sampleRateHz"
-                v-model:spectrum-rate-hz="spectrumRateHz" :averaging-count="averagingCount" :colormap="colormap"
-                :max-db="maxDb" :min-db="minDb" :spectrum-visible="spectrumVisible"
-                :waterfall-visible="waterfallVisible"
-                :num-freq-samples="numFreqSamples" :num-time-samples="numTimeSamples" />
+                v-model:spectrum-rate-hz="spectrumRateHz" v-model:averaging-count="averagingCount"
+                v-model:colormap="colormap" v-model:max-db="maxDb" v-model:min-db="minDb"
+                v-model:spectrum-visible="spectrumVisible" v-model:waterfall-visible="waterfallVisible"
+                v-model:num-freq-samples="numFreqSamples" v-model:num-time-samples="numTimeSamples" />
         </template>
 
         <template #after>

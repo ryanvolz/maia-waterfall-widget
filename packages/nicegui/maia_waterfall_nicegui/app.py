@@ -75,7 +75,7 @@ def root() -> None:
 async def play_spectra(waterfall) -> None:
     waterfall.spectrum_rate_hz = 10
     waterfall.sample_rate_hz = 10e6
-    waterfall.center_freq_hz = None
+    waterfall.center_freq_hz = 0
     rng = np.random.default_rng()
     while not app.is_stopped:
         # await asyncio.sleep(1.0)

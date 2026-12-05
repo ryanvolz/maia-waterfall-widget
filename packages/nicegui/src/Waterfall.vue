@@ -1,7 +1,10 @@
 <script setup>
-import { onMounted, onUnmounted, ref, useId, watchEffect } from "vue";
+import { useQuasar } from "quasar";
+import { onMounted, ref, useId, watch, watchEffect } from "vue";
 import { vResizeObserver } from "@vueuse/components";
 import { make_waterfall } from "maia-waterfall";
+
+const $q = useQuasar();
 
 const props = defineProps({
     // Normal props that are only set by the parent
@@ -24,26 +27,6 @@ const props = defineProps({
     waterfallVisible: Boolean,
 });
 
-const waterfallCanvasId = useId();
-const waterfall = ref({});
-
-// For updating values that are stored locally and can be changed
-// locally in the client from the corresponding props
-const update_from_props = () => {
-    if (typeof waterfall.value.set_freq_samprate === "function") {
-        waterfall.value.averaging_count = props.averagingCount ?? 1;
-        waterfall.value.colormap = props.colormap ?? "turbo";
-        waterfall.value.spectrum_visible = props.spectrumVisible;
-        waterfall.value.waterfall_max_db = props.maxDb ?? 3;
-        waterfall.value.waterfall_min_db = props.minDb ?? -40;
-        waterfall.value.waterfall_update_rate_hz = props.spectrumRateHz ?? null;
-        waterfall.value.waterfall_visible = props.waterfallVisible;
-        waterfall.value.set_freq_samprate(props.centerFreqHz ?? 0, props.sampleRateHz ?? 10e6);
-    }
-}
-// Set initial local values from props and react to updates
-watchEffect(update_from_props);
-
 // We emit these in response to native events captured from the waterfall canvas
 const emit = defineEmits([
     "update:averaging-count",
@@ -51,26 +34,104 @@ const emit = defineEmits([
     "update:colormap",
     "update:max-db",
     "update:min-db",
+    "update:num-freq-samples",
+    "update:num-time-samples",
     "update:sample-rate-hz",
     "update:spectrum-rate-hz",
     "update:spectrum-visible",
     "update:waterfall-visible"
 ]);
 
+// Store waterfall settings in browser session storage, with initial values from props if not found in storage
+const averagingCount = $q.sessionStorage.useStorage("averagingCount", { default: () => props.averagingCount ?? 1 });
+const centerFreqHz = $q.sessionStorage.useStorage("centerFreqHz", { default: () => props.centerFreqHz ?? 0 });
+const colormap = $q.sessionStorage.useStorage("colormap", { default: () => props.colormap ?? "turbo" });
+const maxDb = $q.sessionStorage.useStorage("maxDb", { default: () => props.maxDb ?? 3 });
+const minDb = $q.sessionStorage.useStorage("minDb", { default: () => props.minDb ?? -40 });
+const numFreqSamples = $q.sessionStorage.useStorage("numFreqSamples", { default: () => props.numFreqSamples });
+const numTimeSamples = $q.sessionStorage.useStorage("numTimeSamples", { default: () => props.numTimeSamples });
+const sampleRateHz = $q.sessionStorage.useStorage("sampleRateHz", { default: () => props.sampleRateHz ?? 10e6 });
+const spectrumRateHz = $q.sessionStorage.useStorage("spectrumRateHz", { default: () => props.spectrumRateHz ?? null });
+const spectrumVisible = $q.sessionStorage.useStorage("spectrumVisible", { default: () => props.spectrumVisible });
+const waterfallVisible = $q.sessionStorage.useStorage("waterfallVisible", { default: () => props.waterfallVisible });
+
+// Update the stored settings when props change
+watch(() => props.averagingCount, (newVal) => averagingCount.value = newVal);
+watch(() => props.centerFreqHz, (newVal) => centerFreqHz.value = newVal);
+watch(() => props.colormap, (newVal) => colormap.value = newVal);
+watch(() => props.maxDb, (newVal) => maxDb.value = newVal);
+watch(() => props.minDb, (newVal) => minDb.value = newVal);
+watch(() => props.numFreqSamples, (newVal) => numFreqSamples.value = newVal);
+watch(() => props.numTimeSamples, (newVal) => numTimeSamples.value = newVal);
+watch(() => props.sampleRateHz, (newVal) => sampleRateHz.value = newVal);
+watch(() => props.spectrumRateHz, (newVal) => spectrumRateHz.value = newVal);
+watch(() => props.spectrumVisible, (newVal) => spectrumVisible.value = newVal);
+watch(() => props.waterfallVisible, (newVal) => waterfallVisible.value = newVal);
+
+// Emit the initial values so parents know if it is different than the initial prop
+if (averagingCount.value !== props.averagingCount) {
+    emit("update:averaging-count", averagingCount.value);
+}
+if (centerFreqHz.value !== props.centerFreqHz) {
+    emit("update:center-freq-hz", centerFreqHz.value);
+}
+if (colormap.value !== props.colormap) {
+    emit("update:colormap", colormap.value);
+}
+if (maxDb.value !== props.maxDb) {
+    emit("update:max-db", maxDb.value);
+}
+if (minDb.value !== props.minDb) {
+    emit("update:min-db", minDb.value);
+}
+if (numFreqSamples.value !== props.numFreqSamples) {
+    emit("update:num-freq-samples", numFreqSamples.value);
+}
+if (numTimeSamples.value !== props.numTimeSamples) {
+    emit("update:num-time-samples", numTimeSamples.value);
+}
+if (sampleRateHz.value !== props.sampleRateHz) {
+    emit("update:sample-rate-hz", sampleRateHz.value);
+}
+if (spectrumRateHz.value !== props.spectrumRateHz) {
+    emit("update:spectrum-rate-hz", spectrumRateHz.value);
+}
+if (spectrumVisible.value !== props.spectrumVisible) {
+    emit("update:spectrum-visible", spectrumVisible.value);
+}
+if (waterfallVisible.value !== props.waterfallVisible) {
+    emit("update:waterfall-visible", waterfallVisible.value);
+}
+
+const waterfallCanvasId = useId();
+const waterfall = ref({});
+
+// For updating waterfall when the local settings refs change
+const update_from_local_refs = () => {
+    if (typeof waterfall.value.set_freq_samprate === "function") {
+        waterfall.value.averaging_count = averagingCount.value;
+        waterfall.value.colormap = colormap.value;
+        waterfall.value.spectrum_visible = spectrumVisible.value;
+        waterfall.value.waterfall_max_db = maxDb.value;
+        waterfall.value.waterfall_min_db = minDb.value;
+        waterfall.value.waterfall_update_rate_hz = spectrumRateHz.value;
+        waterfall.value.waterfall_visible = waterfallVisible.value;
+        waterfall.value.set_freq_samprate(centerFreqHz.value, sampleRateHz.value);
+    }
+}
+// Set initial waterfall properties from local refs and react to updates
+watchEffect(update_from_local_refs);
+
 onMounted(() => {
     waterfall.value = make_waterfall(
         waterfallCanvasId,
-        props.numFreqSamples,
-        props.numTimeSamples,
+        numFreqSamples.value,
+        numTimeSamples.value,
     );
-    update_from_props();
+    update_from_local_refs();
 });
 
-onUnmounted(() => {
-    console.log("Unmounted")
-})
-
-const put_spectrum = (args) => {
+function put_spectrum(args) {
     const bytes = Uint8Array.fromBase64(args.data);
     const spec = new Float32Array(bytes.buffer);
     waterfall.value.put_waterfall_spectrum?.(spec);
@@ -93,6 +154,6 @@ defineExpose({ put_spectrum, waterfall });
             @SpectrumVisible="$emit('update:spectrum-visible', $event.detail)"
             @UpdateRateHz="$emit('update:spectrum-rate-hz', $event.detail)"
             @WaterfallVisible="$emit('update:waterfall-visible', $event.detail)"
-            :style="'user-select: none; -webkit-user-select: none; -ms-user-select: none'" />
+            :style="'user-select: none; -webkit-user-select: none; -ms-user-select: none;'" />
     </div>
 </template>
