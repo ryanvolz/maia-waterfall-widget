@@ -3,6 +3,7 @@ import { useQuasar } from "quasar";
 import { computed, ref, useTemplateRef, watch } from "vue";
 
 import Waterfall from "./Waterfall.vue";
+import WaterfallConfigDialog from "./WaterfallConfigDialog.vue";
 
 const $q = useQuasar();
 
@@ -64,6 +65,27 @@ const updateRangeDb = (event) => {
     if (minDb.value !== event.min) {
         minDb.value = event.min;
     }
+}
+
+const openConfigDialog = () => {
+    $q.dialog({
+        component: WaterfallConfigDialog,
+        componentProps: {
+            numFreqSamples: numFreqSamples.value,
+            numTimeSamples: numTimeSamples.value,
+            rangeMaxDb: rangeMaxDb.value,
+            rangeMinDb: rangeMinDb.value,
+            toolbarHeight: toolbarHeight.value,
+            toolbarMaxHeight: toolbarMaxHeight.value,
+        },
+    }).onOk((config) => {
+        numFreqSamples.value = config.numFreqSamples;
+        numTimeSamples.value = config.numTimeSamples;
+        rangeMaxDb.value = config.rangeMaxDb;
+        rangeMinDb.value = config.rangeMinDb;
+        toolbarMaxHeight.value = config.toolbarMaxHeight;
+        toolbarHeight.value = config.toolbarHeight;
+    });
 }
 
 const waterfallRefreshCounter = ref(0);
@@ -135,8 +157,10 @@ defineExpose({ put_spectrum });
                             label="# spectra" :min="1" :max="10000" stack-label dense borderless />
                     </template>
                 </q-field>
-                <q-input class="col-auto q-mr-sm" v-model.number.lazy="numTimeSamples" type="number" label="# time"
-                    :min="1" :max="10000" required stack-label dense borderless />
+                <q-btn class="col-auto self-center" icon="settings" color="primary" flat round dense @click="openConfigDialog">
+                    <q-tooltip cursor-position delay="1000" anchor="center" self="bottom">Configure
+                        waterfall</q-tooltip>
+                </q-btn>
                 <slot></slot>
                 <slot name="after"></slot>
             </div>

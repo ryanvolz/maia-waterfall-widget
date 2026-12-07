@@ -63,7 +63,7 @@ def root() -> None:
     with WaterfallWithToolbar(**app.storage.user["waterfall"]).bind_all_to(
         app.storage.user["waterfall"]
     ) as waterfall:
-        PlayWaterfallButton().props("dense round")
+        PlayWaterfallButton().classes("self-center").props("dense round")
 
     logger.debug(f"Initial waterfall props: {waterfall.props}")
     if len(app.storage.user["waterfall"].change_handlers) < 2:
