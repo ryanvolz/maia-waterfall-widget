@@ -1,15 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Massachusetts Institute of Technology
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use itertools::{izip, repeat_n};
 use maia_wasm::render::RenderEngine;
 use maia_wasm::ui::colormap::Colormap;
 use maia_wasm::waterfall::{Waterfall, WaterfallShape};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::prelude::*;
 
+mod average;
+mod resample;
 mod throttle;
 mod websocket;
+use average::SpectrumAverage;
+use resample::resample_spectrum;
 use throttle::{DEFAULT_REANCHOR_FRACTION, Throttle};
 use websocket::{SpectrumHandler, WebSocketClient};
 
@@ -19,207 +22,6 @@ fn colormap_from_string(colormap_str: &str) -> Result<Colormap, &str> {
         "viridis" => Ok(Colormap::Viridis),
         "inferno" => Ok(Colormap::Inferno),
         _ => Err("invalid colormap name"),
-    }
-}
-
-fn resample_spectrum(
-    spectrum_linear: &js_sys::Float32Array,
-    num_samples: usize,
-) -> Result<js_sys::Float32Array, String> {
-    // Fourier resampling a la scipy.signal.resample (without windowing)
-    let n_x = spectrum_linear.length() as usize;
-
-    if n_x == num_samples {
-        return Ok(spectrum_linear.clone());
-    }
-
-    let mut planner = realfft::RealFftPlanner::<f32>::new();
-    let rfft = planner.plan_fft_forward(n_x);
-    let irfft = planner.plan_fft_inverse(num_samples);
-    let mut x = spectrum_linear.to_vec();
-    // common vec for referencing result of forward FFT and input to inverse FFT
-    // using their corresponding complex output/input lengths
-    let mut y_vec = if n_x > num_samples {
-        rfft.make_output_vec()
-    } else {
-        // make_input_vec() initializes with zeros, so it will contain forward result
-        // zero-padded for use in the inverse real FFT
-        irfft.make_input_vec()
-    };
-    let mut x_r = irfft.make_output_vec();
-
-    // first convert with ln so all reals are valid instead of just positive values
-    // (and thus interpolate in the space on which the spectrum will be viewed)
-    for el in x.iter_mut() {
-        *el = el.ln();
-    }
-
-    match rfft.process(&mut x, &mut y_vec[..rfft.complex_len()]) {
-        Err(ffterr) => return Err(ffterr.to_string()),
-        Ok(val) => val,
-    }
-    // account for unpaired bin at m / 2
-    let m = std::cmp::min(num_samples, n_x);
-    if (m % 2) == 0 {
-        if num_samples < n_x {
-            // sample at bin m / 2 must also have imaginary part == 0 since it must
-            // be its own complex conjugate to satisfy symmetry
-            y_vec[m / 2] = y_vec[m / 2] + y_vec[m / 2].conj();
-        } else {
-            y_vec[m / 2] = 0.5 * y_vec[m / 2];
-        }
-    }
-    // apply scaling (rfft/irfft do not apply any scaling)
-    for el in y_vec[..irfft.complex_len()].iter_mut() {
-        *el = *el / (n_x as f32);
-    }
-    match irfft.process(&mut y_vec[..irfft.complex_len()], &mut x_r) {
-        Err(ffterr) => return Err(ffterr.to_string()),
-        Ok(val) => val,
-    }
-
-    // convert back from reals to positive values by applying inverse of ln done above
-    for el in x_r.iter_mut() {
-        *el = el.exp();
-    }
-
-    Ok(js_sys::Float32Array::new_from_slice(&x_r))
-}
-
-#[derive(Clone)]
-struct SpectrumAverage {
-    n_freq: usize,
-    n_time: usize,
-    history: Vec<f32>,
-    current_index: usize,
-    current_count: usize,
-    current_sum: Vec<f32>,
-}
-
-impl SpectrumAverage {
-    fn new(n_freq: usize, n_time: usize) -> Self {
-        Self {
-            n_freq: n_freq,
-            n_time: n_time,
-            history: vec![0.0; n_freq * n_time],
-            current_index: (n_time - 1),
-            current_count: 0,
-            current_sum: vec![0.0; n_freq],
-        }
-    }
-
-    fn reset(&mut self) {
-        self.current_index = self.n_time - 1;
-        self.current_count = 0;
-        // Store 1 more spectrum in the history that is not included in the sum
-        // so
-        self.history.resize(self.n_freq * self.n_time, 0.0);
-        for x in self.current_sum.iter_mut() {
-            *x = 0.0;
-        }
-    }
-
-    fn set_averaging_count(&mut self, n_time: usize) -> Result<(), &str> {
-        if n_time <= 0 {
-            return Err("Averaging count must be > 0");
-        } else if n_time == self.n_time {
-            return Ok(());
-        } else if n_time == 1 {
-            // Special case where we're not doing any averaging, so we can reset
-            self.n_time = n_time;
-            self.reset();
-        } else if n_time > self.n_time {
-            // Reserve the extra space
-            let n_added = n_time - self.n_time;
-            self.history.reserve(n_added);
-            // Insert zeros into history after current_index
-            let next_index = (self.current_index + 1) % n_time;
-            self.history.splice(
-                next_index * self.n_freq..next_index * self.n_freq,
-                repeat_n(0.0, n_added * self.n_freq),
-            );
-            // If we expanded the history before current_index (only when next_index == 0)
-            // then shift current_index to account for that
-            if next_index == 0 {
-                self.current_index += n_added;
-            }
-            self.n_time = n_time;
-        } else {
-            let mut n_removed = self.n_time - n_time;
-            let mut next_index = (self.current_index + 1) % self.n_time;
-            while n_removed > 0 {
-                let end_index = std::cmp::min(next_index + n_removed, self.n_time);
-                let removed: Vec<_> = self
-                    .history
-                    .drain(next_index * self.n_freq..end_index * self.n_freq)
-                    .collect();
-                let just_removed = end_index - next_index;
-                n_removed -= just_removed;
-                // Subtract removed data from the sum
-                for i_rem in 0..just_removed {
-                    let current_slice = &removed[i_rem * self.n_freq..(i_rem + 1) * self.n_freq];
-                    for (x_sum, x_old) in izip!(self.current_sum.iter_mut(), current_slice.iter()) {
-                        *x_sum = *x_sum - *x_old;
-                    }
-                }
-                // If we removed from the beginning of the vector, shift current_index
-                // to account for that
-                if next_index == 0 {
-                    self.current_index -= just_removed;
-                }
-                // Either we remove from beginning for next loop, or we're done
-                next_index = 0;
-            }
-            self.n_time = n_time;
-            self.current_count = std::cmp::min(self.current_count, self.n_time);
-        }
-        Ok(())
-    }
-
-    fn add_spectrum(&mut self, spectrum_linear: &js_sys::Float32Array) -> js_sys::Float32Array {
-        let n_freq = spectrum_linear.length() as usize;
-        if n_freq != self.n_freq {
-            // Incoming array has incompatible shape with current history, so
-            // update the shape and reset the stored history
-            self.n_freq = n_freq;
-            self.reset();
-        }
-
-        // Get slice of history where we will be storing incoming array (and subtracting old values)
-        self.current_index = (self.current_index + 1) % self.n_time;
-        let current_slice = &mut self.history
-            [self.current_index * self.n_freq..(self.current_index + 1) * self.n_freq];
-
-        // Update the current sum: sum = sum + new - old
-        // and store the new values into the history
-        let incoming_vec = spectrum_linear.to_vec();
-        for (x_sum, x_new, x_old) in izip!(
-            self.current_sum.iter_mut(),
-            incoming_vec.iter(),
-            current_slice.iter_mut()
-        ) {
-            if self.current_count == self.n_time {
-                *x_sum = *x_sum - *x_old;
-            }
-            *x_sum = *x_sum + *x_new;
-            *x_old = *x_new;
-        }
-
-        // Update the count of how many spectra the sum contains
-        if self.current_count < self.n_time {
-            self.current_count += 1;
-        }
-
-        self.get_average()
-    }
-
-    fn get_average(&self) -> js_sys::Float32Array {
-        let mut avg = Vec::with_capacity(self.n_freq);
-
-        for x in self.current_sum.iter() {
-            avg.push(x / (self.current_count as f32));
-        }
-        js_sys::Float32Array::new_from_slice(avg.as_slice())
     }
 }
 
@@ -253,6 +55,21 @@ struct Inner {
     state: RefCell<WaterfallState>,
 }
 
+impl Inner {
+    /// Dispatches an event on the canvas that tells listeners (such as the
+    /// component that contains the waterfall) that a setting has changed.
+    ///
+    /// Call this without holding a borrow of any of the `RefCell`s, because a
+    /// listener can call back into the waterfall.
+    fn dispatch_event(&self, name: &str, detail: impl Into<JsValue>) -> Result<(), JsValue> {
+        let event_init = web_sys::CustomEventInit::new();
+        event_init.set_detail(&detail.into());
+        let event = web_sys::CustomEvent::new_with_event_init_dict(name, &event_init)?;
+        self.canvas.dispatch_event(&event)?;
+        Ok(())
+    }
+}
+
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct WaterfallJsAPI {
@@ -272,11 +89,7 @@ impl WaterfallJsAPI {
                 .averaged_spectrum
                 .borrow_mut()
                 .set_averaging_count(value)?;
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event =
-                web_sys::CustomEvent::new_with_event_init_dict("AveragingCount", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("AveragingCount", value)?;
         }
         Ok(())
     }
@@ -314,10 +127,7 @@ impl WaterfallJsAPI {
                     .load_colormap(&mut render_engine, cmap.colormap_as_slice())
                     .unwrap();
             }
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event = web_sys::CustomEvent::new_with_event_init_dict("Colormap", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("Colormap", value)?;
         }
         Ok(())
     }
@@ -334,13 +144,15 @@ impl WaterfallJsAPI {
         spectrum_linear: &js_sys::Float32Array,
     ) -> Result<(), JsValue> {
         let n_freq = self.inner.averaged_spectrum.borrow().n_freq;
-        let resampled_spectrum_linear = resample_spectrum(spectrum_linear, n_freq)?;
+        let resampled_spectrum_linear = resample_spectrum(&spectrum_linear.to_vec(), n_freq)?;
         let averaged_spectrum_linear = self
             .inner
             .averaged_spectrum
             .borrow_mut()
             .add_spectrum(&resampled_spectrum_linear);
-        self.inner.throttle.push(averaged_spectrum_linear);
+        self.inner
+            .throttle
+            .push(js_sys::Float32Array::new_from_slice(&averaged_spectrum_linear));
         Ok(())
     }
 
@@ -403,18 +215,10 @@ impl WaterfallJsAPI {
             &mut self.inner.render_engine.borrow_mut(),
         )?;
         if center_freq_hz != freq_samprate.0 {
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(center_freq_hz).as_ref());
-            let event =
-                web_sys::CustomEvent::new_with_event_init_dict("CenterFreqHz", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("CenterFreqHz", center_freq_hz)?;
         }
         if sample_rate_hz != freq_samprate.1 {
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(sample_rate_hz).as_ref());
-            let event =
-                web_sys::CustomEvent::new_with_event_init_dict("SampleRateHz", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("SampleRateHz", sample_rate_hz)?;
         }
         Ok(())
     }
@@ -467,11 +271,7 @@ impl WaterfallJsAPI {
         };
         *self.inner.spectrum_client.borrow_mut() = client;
         self.inner.state.borrow_mut().spectrum_url = url.clone();
-        let event_init = web_sys::CustomEventInit::new();
-        event_init.set_detail(JsValue::from(url).as_ref());
-        let event =
-            web_sys::CustomEvent::new_with_event_init_dict("SpectrumUrl", &event_init)?;
-        self.inner.canvas.dispatch_event(&event)?;
+        self.inner.dispatch_event("SpectrumUrl", url)?;
         Ok(())
     }
 
@@ -484,10 +284,7 @@ impl WaterfallJsAPI {
         if self.inner.state.borrow().max_db != value {
             self.inner.state.borrow_mut().max_db = value;
             self.inner.waterfall.borrow_mut().set_waterfall_max(value);
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event = web_sys::CustomEvent::new_with_event_init_dict("MaxDb", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("MaxDb", value)?;
         }
         Ok(())
     }
@@ -501,10 +298,7 @@ impl WaterfallJsAPI {
         if self.inner.state.borrow().min_db != value {
             self.inner.state.borrow_mut().min_db = value;
             self.inner.waterfall.borrow_mut().set_waterfall_min(value);
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event = web_sys::CustomEvent::new_with_event_init_dict("MinDb", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("MinDb", value)?;
         }
         Ok(())
     }
@@ -522,11 +316,7 @@ impl WaterfallJsAPI {
                 .borrow_mut()
                 .set_waterfall_update_rate(value.unwrap_or(-1.0));
             self.inner.throttle.set_rate_hz(value);
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event =
-                web_sys::CustomEvent::new_with_event_init_dict("UpdateRateHz", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("UpdateRateHz", value)?;
         }
         Ok(())
     }
@@ -539,11 +329,7 @@ impl WaterfallJsAPI {
     pub fn set_spectrum_visible(&self, value: bool) -> Result<(), JsValue> {
         if self.inner.waterfall.borrow().is_spectrum_visible() != value {
             self.inner.waterfall.borrow_mut().set_spectrum_visible(value);
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event =
-                web_sys::CustomEvent::new_with_event_init_dict("SpectrumVisible", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("SpectrumVisible", value)?;
         }
         Ok(())
     }
@@ -556,11 +342,7 @@ impl WaterfallJsAPI {
     pub fn set_waterfall_visible(&self, value: bool) -> Result<(), JsValue> {
         if self.inner.waterfall.borrow().is_waterfall_visible() != value {
             self.inner.waterfall.borrow_mut().set_waterfall_visible(value);
-            let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(value).as_ref());
-            let event =
-                web_sys::CustomEvent::new_with_event_init_dict("WaterfallVisible", &event_init)?;
-            self.inner.canvas.dispatch_event(&event)?;
+            self.inner.dispatch_event("WaterfallVisible", value)?;
         }
         Ok(())
     }
