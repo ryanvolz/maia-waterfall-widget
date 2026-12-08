@@ -6,8 +6,10 @@ import typing
 from dataclasses import dataclass
 
 import nicegui
+import nicegui.events
+import nicegui.props
 import numpy as np
-from nicegui import binding, ui
+from nicegui import binding, dependencies, ui
 
 logger = logging.getLogger("maia_waterfall_nicegui.waterfall")
 logger.setLevel(os.environ.get("NICEGUI_MAIA_WATERFALL_LOG_LEVEL", "INFO"))
@@ -52,21 +54,21 @@ class BindablePropsBase:
     )
 
     def __post_init__(self, tag, _client) -> None:
-        super().__init__(tag, _client=_client)
+        super().__init__(tag, _client=_client)  # ty: ignore[unknown-argument, too-many-positional-arguments]
         # set event handlers and default values for descriptor attributes defined above
         # (initial values can be provided as __init__ arguments)
         for attr, attr_prop in self.iter_field_props():
-            self.on(
+            self.on(  # ty: ignore[missing-attribute]
                 f"update:{attr_prop}",
                 lambda e, attr=attr: self._handle_client_attr_change(attr, e.args),
                 throttle=0.1,
             )
-            self._props.set_optional(attr_prop, getattr(self, attr))
+            self._props.set_optional(attr_prop, getattr(self, attr))  # ty: ignore[missing-attribute]
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
 
-        # Define bindable properties according to cls.attr_props_map
+        # Define bindable properties for dataclass fields
         for attr, attr_prop in cls.iter_field_props():
             property = binding.BindableProperty(
                 on_change=lambda sender, value, attr_prop=attr_prop: typing.cast(
@@ -88,7 +90,7 @@ class BindablePropsBase:
 
     def _handle_attr_change(self, attr_prop, value):
         logger.debug(f"Setting {attr_prop} to {value}")
-        self._props[attr_prop] = value
+        self._props[attr_prop] = value  # ty: ignore[missing-attribute]
 
     def _handle_client_attr_change(self, attr, value):
         logger.debug(f"Client changed {attr} to {value}")
@@ -163,6 +165,7 @@ class WaterfallArgs(BindablePropsBase):
     sample_rate_hz: float = 10e6
     spectrum_rate_hz: float | None = None
     spectrum_visible: bool = False
+    spectrum_url: str | None = None
     waterfall_visible: bool = True
 
 
@@ -185,19 +188,24 @@ class WaterfallBase(
         hash = cls.component.key.split("/")[0]
         for component_extra in component_extras:
             key = f"{hash}/{component_extra}"
-            if key not in nicegui.dependencies.js_components:
-                component = nicegui.dependencies.JsComponent(
+            if key not in dependencies.js_components:
+                component = dependencies.JsComponent(
                     key=key,
                     name=f"{cls.component.name}_{component_extra}",
                     path=cls.component.path.parent / component_extra,
                 )
-                nicegui.dependencies.js_components[component.key] = component
+                dependencies.js_components[component.key] = component
 
     def put_spectrum(
         self,
         linear_spectrum: np.ndarray[tuple[int, int], np.dtype[np.generic]],
     ):
         """Add a spectrum line or lines to the waterfall display.
+
+        This sends the spectra to the client by calling a Javascript method
+        through the NiceGUI connection. To send spectra some other way, such as
+        through a WebSocket, set the `spectrum_url` attribute to the address that
+        the client should listen at.
 
         Parameters
         ----------

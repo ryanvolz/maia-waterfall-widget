@@ -8,6 +8,9 @@ use maia_wasm::waterfall::{Waterfall, WaterfallShape};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::prelude::*;
 
+mod websocket;
+use websocket::{SpectrumHandler, WebSocketClient};
+
 fn colormap_from_string(colormap_str: &str) -> Result<Colormap, &str> {
     match colormap_str {
         "turbo" => Ok(Colormap::Turbo),
@@ -218,12 +221,32 @@ impl SpectrumAverage {
     }
 }
 
+// Resample and average an incoming spectrum, then add it to the waterfall.
+// This is shared by WaterfallJsAPI::put_waterfall_spectrum and spectrum
+// listening clients so that spectra take the same path no matter how they arrive.
+fn put_spectrum(
+    waterfall: &RefCell<Waterfall>,
+    averaged_spectrum: &RefCell<SpectrumAverage>,
+    spectrum_linear: &js_sys::Float32Array,
+) -> Result<(), JsValue> {
+    let resampled_spectrum_linear =
+        resample_spectrum(spectrum_linear, averaged_spectrum.borrow().n_freq)?;
+    let averaged_spectrum_linear = averaged_spectrum
+        .borrow_mut()
+        .add_spectrum(&resampled_spectrum_linear);
+    waterfall
+        .borrow_mut()
+        .put_waterfall_spectrum(&averaged_spectrum_linear);
+    Ok(())
+}
+
 #[derive(Clone)]
 struct WaterfallState {
     colormap: String,
     last_spectrum_timestamp: f64,
     max_db: f32,
     min_db: f32,
+    spectrum_url: Option<String>,
     update_rate_hz: Option<f32>,
 }
 
@@ -234,7 +257,8 @@ pub struct WaterfallJsAPI {
     render_engine: Rc<RefCell<RenderEngine>>,
     canvas: Rc<web_sys::HtmlCanvasElement>,
     shape: WaterfallShape,
-    averaged_spectrum: SpectrumAverage,
+    averaged_spectrum: Rc<RefCell<SpectrumAverage>>,
+    spectrum_client: Rc<RefCell<Option<WebSocketClient>>>,
     state: WaterfallState,
 }
 
@@ -242,12 +266,14 @@ pub struct WaterfallJsAPI {
 impl WaterfallJsAPI {
     #[wasm_bindgen(getter)]
     pub fn averaging_count(&self) -> usize {
-        self.averaged_spectrum.n_time
+        self.averaged_spectrum.borrow().n_time
     }
     #[wasm_bindgen(setter)]
     pub fn set_averaging_count(&mut self, value: usize) -> Result<(), JsValue> {
-        if self.averaged_spectrum.n_time != value {
-            self.averaged_spectrum.set_averaging_count(value)?;
+        if self.averaged_spectrum.borrow().n_time != value {
+            self.averaged_spectrum
+                .borrow_mut()
+                .set_averaging_count(value)?;
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(value).as_ref());
             let event =
@@ -296,14 +322,7 @@ impl WaterfallJsAPI {
         &mut self,
         spectrum_linear: &js_sys::Float32Array,
     ) -> Result<(), JsValue> {
-        let resampled_spectrum_linear = resample_spectrum(spectrum_linear, self.shape.freq)?;
-        let averaged_spectrum_linear = self
-            .averaged_spectrum
-            .add_spectrum(&resampled_spectrum_linear);
-        self.waterfall
-            .borrow_mut()
-            .put_waterfall_spectrum(&averaged_spectrum_linear);
-        Ok(())
+        put_spectrum(&self.waterfall, &self.averaged_spectrum, spectrum_linear)
     }
 
     // #[wasm_bindgen]
@@ -346,6 +365,16 @@ impl WaterfallJsAPI {
     //     }
     //     Ok(())
     // }
+
+    #[wasm_bindgen(getter)]
+    pub fn num_freq_samples(&self) -> usize {
+        self.shape.freq
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn num_time_samples(&self) -> usize {
+        self.shape.time
+    }
 
     #[wasm_bindgen]
     pub fn resize_canvas(&mut self) {
@@ -395,6 +424,60 @@ impl WaterfallJsAPI {
                 web_sys::CustomEvent::new_with_event_init_dict("SampleRateHz", &event_init)?;
             self.canvas.dispatch_event(&event)?;
         }
+        Ok(())
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn spectrum_url(&self) -> Option<String> {
+        self.state.spectrum_url.clone()
+    }
+    /// Set the WebSocket URL from which spectra are received.
+    ///
+    /// A `ws://` or `wss://` URL starts a WebSocket client that sends the
+    /// spectra it receives through `put_waterfall_spectrum`. Setting `null`,
+    /// `undefined`, or an empty string stops any existing client.
+    #[wasm_bindgen(setter)]
+    pub fn set_spectrum_url(&mut self, value: Option<String>) -> Result<(), JsValue> {
+        // Transform empty URL to None value
+        let value = value.filter(|url| !url.is_empty());
+
+        // Exit if the URL has not changed
+        if self.state.spectrum_url == value {
+            return Ok(());
+        }
+
+        // Drop (and thus close) any existing client before starting a new one
+        self.spectrum_client.borrow_mut().take();
+
+        // Set up spectrum handler function
+        let waterfall = Rc::clone(&self.waterfall);
+        let averaged_spectrum = Rc::clone(&self.averaged_spectrum);
+        let handler: SpectrumHandler = Rc::new(move |spectrum_linear| {
+            put_spectrum(&waterfall, &averaged_spectrum, spectrum_linear)
+        });
+
+        let (client, url) = match value {
+            Some(url) if url.starts_with("ws://") || url.starts_with("wss://") => {
+                (Some(WebSocketClient::start(url.clone(), handler)?), Some(url))
+            },
+            Some(url) => {
+                web_sys::console::warn_1(
+                    &format!(
+                        "spectrum_url must start with ws:// or wss://, not starting client: {url}"
+                    )
+                    .into(),
+                );
+                (None, None)
+            },
+            None => (None, None),
+        };
+        *self.spectrum_client.borrow_mut() = client;
+        self.state.spectrum_url = url;
+        let event_init = web_sys::CustomEventInit::new();
+        event_init.set_detail(JsValue::from(self.state.spectrum_url.clone()).as_ref());
+        let event =
+            web_sys::CustomEvent::new_with_event_init_dict("SpectrumUrl", &event_init)?;
+        self.canvas.dispatch_event(&event)?;
         Ok(())
     }
 
@@ -516,12 +599,14 @@ pub fn make_waterfall(
         render_engine: render_engine,
         canvas: canvas,
         shape: shape,
-        averaged_spectrum: SpectrumAverage::new(num_freq_samples, 1),
+        averaged_spectrum: Rc::new(RefCell::new(SpectrumAverage::new(num_freq_samples, 1))),
+        spectrum_client: Rc::new(RefCell::new(None)),
         state: WaterfallState {
             colormap: "turbo".to_string(),
             last_spectrum_timestamp: 0.0,
             max_db: 85.0,
             min_db: 35.0,
+            spectrum_url: None,
             update_rate_hz: None,
         },
     })

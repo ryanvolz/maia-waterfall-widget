@@ -18,6 +18,7 @@ const rangeMaxDb = defineModel("rangeMaxDb", { type: Number, default: 10 });
 const rangeMinDb = defineModel("rangeMinDb", { type: Number, default: -150 });
 const sampleRateHz = defineModel("sampleRateHz", { type: Number });
 const spectrumRateHz = defineModel("spectrumRateHz", { type: [Number, null] });
+const spectrumUrl = defineModel("spectrumUrl", { type: String, default: null });
 const spectrumVisible = defineModel("spectrumVisible", { type: Boolean });
 const toolbarHeight = defineModel("toolbarHeight", { type: Number, default: 40 });
 const toolbarMaxHeight = defineModel("toolbarMaxHeight", { type: Number, default: 40 });
@@ -109,11 +110,12 @@ defineExpose({ put_spectrum });
         before-class="column no-wrap">
         <template #before>
             <Waterfall ref="waterfall" :key="waterfallRefreshCounter" class="fit col"
-                v-model:center-freq-hz="centerFreqHz" v-model:sample-rate-hz="sampleRateHz"
-                v-model:spectrum-rate-hz="spectrumRateHz" v-model:averaging-count="averagingCount"
+                v-model:averaging-count="averagingCount" v-model:center-freq-hz="centerFreqHz"
                 v-model:colormap="colormap" v-model:max-db="maxDb" v-model:min-db="minDb"
-                v-model:spectrum-visible="spectrumVisible" v-model:waterfall-visible="waterfallVisible"
-                v-model:num-freq-samples="numFreqSamples" v-model:num-time-samples="numTimeSamples" />
+                v-model:num-freq-samples="numFreqSamples" v-model:num-time-samples="numTimeSamples"
+                v-model:sample-rate-hz="sampleRateHz" v-model:spectrum-rate-hz="spectrumRateHz"
+                v-model:spectrum-visible="spectrumVisible" v-model:spectrum-url="spectrumUrl"
+                v-model:waterfall-visible="waterfallVisible" />
         </template>
 
         <template #after>

@@ -1,6 +1,6 @@
 <script setup>
 import { useQuasar } from "quasar";
-import { onMounted, ref, useId, watch, watchEffect } from "vue";
+import { onMounted, onUnmounted, ref, useId, watch, watchEffect } from "vue";
 import { vResizeObserver } from "@vueuse/components";
 import { make_waterfall } from "maia-waterfall";
 
@@ -24,6 +24,7 @@ const props = defineProps({
     sampleRateHz: Number,
     spectrumRateHz: [Number, null],
     spectrumVisible: Boolean,
+    spectrumUrl: [String, null],
     waterfallVisible: Boolean,
 });
 
@@ -39,6 +40,7 @@ const emit = defineEmits([
     "update:sample-rate-hz",
     "update:spectrum-rate-hz",
     "update:spectrum-visible",
+    "update:spectrum-url",
     "update:waterfall-visible"
 ]);
 
@@ -53,6 +55,7 @@ const numTimeSamples = $q.sessionStorage.useStorage("numTimeSamples", { default:
 const sampleRateHz = $q.sessionStorage.useStorage("sampleRateHz", { default: () => props.sampleRateHz ?? 10e6 });
 const spectrumRateHz = $q.sessionStorage.useStorage("spectrumRateHz", { default: () => props.spectrumRateHz ?? null });
 const spectrumVisible = $q.sessionStorage.useStorage("spectrumVisible", { default: () => props.spectrumVisible });
+const spectrumUrl = $q.sessionStorage.useStorage("spectrumUrl", { default: () => props.spectrumUrl });
 const waterfallVisible = $q.sessionStorage.useStorage("waterfallVisible", { default: () => props.waterfallVisible });
 
 // Update the stored settings when props change
@@ -66,6 +69,7 @@ watch(() => props.numTimeSamples, (newVal) => numTimeSamples.value = newVal);
 watch(() => props.sampleRateHz, (newVal) => sampleRateHz.value = newVal);
 watch(() => props.spectrumRateHz, (newVal) => spectrumRateHz.value = newVal);
 watch(() => props.spectrumVisible, (newVal) => spectrumVisible.value = newVal);
+watch(() => props.spectrumUrl, (newVal) => spectrumUrl.value = newVal);
 watch(() => props.waterfallVisible, (newVal) => waterfallVisible.value = newVal);
 
 // Emit the initial values so parents know if it is different than the initial prop
@@ -99,19 +103,23 @@ if (spectrumRateHz.value !== props.spectrumRateHz) {
 if (spectrumVisible.value !== props.spectrumVisible) {
     emit("update:spectrum-visible", spectrumVisible.value);
 }
+if (spectrumUrl.value !== props.spectrumUrl) {
+    emit("update:spectrum-url", spectrumUrl.value);
+}
 if (waterfallVisible.value !== props.waterfallVisible) {
     emit("update:waterfall-visible", waterfallVisible.value);
 }
 
 const waterfallCanvasId = useId();
-const waterfall = ref({});
+const waterfall = ref(null);
 
 // For updating waterfall when the local settings refs change
 const update_from_local_refs = () => {
-    if (typeof waterfall.value.set_freq_samprate === "function") {
+    if (waterfall.value !== null) {
         waterfall.value.averaging_count = averagingCount.value;
         waterfall.value.colormap = colormap.value;
         waterfall.value.spectrum_visible = spectrumVisible.value;
+        waterfall.value.spectrum_url = spectrumUrl.value;
         waterfall.value.waterfall_max_db = maxDb.value;
         waterfall.value.waterfall_min_db = minDb.value;
         waterfall.value.waterfall_update_rate_hz = spectrumRateHz.value;
@@ -129,6 +137,10 @@ onMounted(() => {
         numTimeSamples.value,
     );
     update_from_local_refs();
+});
+
+onUnmounted(() => {
+    waterfall.value = null;
 });
 
 function put_spectrum(args) {
@@ -152,6 +164,7 @@ defineExpose({ put_spectrum, waterfall });
             @Colormap="$emit('update:colormap', $event.detail)" @MaxDb="$emit('update:max-db', $event.detail)"
             @MinDb="$emit('update:min-db', $event.detail)" @SampleRateHz="$emit('update:sample-rate-hz', $event.detail)"
             @SpectrumVisible="$emit('update:spectrum-visible', $event.detail)"
+            @SpectrumUrl="$emit('update:spectrum-url', $event.detail)"
             @UpdateRateHz="$emit('update:spectrum-rate-hz', $event.detail)"
             @WaterfallVisible="$emit('update:waterfall-visible', $event.detail)"
             :style="'user-select: none; -webkit-user-select: none; -ms-user-select: none;'" />

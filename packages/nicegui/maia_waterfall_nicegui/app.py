@@ -1,10 +1,10 @@
 import asyncio
 import logging
 import os
-import queue
 
 import numpy as np
-from nicegui import app, background_tasks, native, ui
+from fastapi import WebSocket, WebSocketDisconnect
+from nicegui import app, background_tasks, binding, native, ui
 
 from maia_waterfall_nicegui import WaterfallWithToolbar
 
@@ -15,37 +15,74 @@ _console_handler = logging.StreamHandler()
 _console_handler.setLevel(logging.DEBUG)
 logger.addHandler(_console_handler)
 
+# Spectrum WebSocket connections from all waterfalls (browser tabs)
+spectrum_websockets: set[WebSocket] = set()
+
+
+@app.websocket("/spectrum_broadcast")
+async def spectrum_broadcast(websocket: WebSocket) -> None:
+    """Send spectra from the app to a waterfall that connects to this endpoint"""
+    await websocket.accept()
+    spectrum_websockets.add(websocket)
+    logger.debug(f"Spectrum WebSocket connected: {websocket.client}")
+    try:
+        # Nothing is expected from the client, but we have to receive to notice
+        # when it disconnects
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        spectrum_websockets.discard(websocket)
+        logger.debug(f"Spectrum WebSocket disconnected: {websocket.client}")
+
+
+async def broadcast_spectrum(spectrum: np.ndarray) -> None:
+    """Send a linear power spectrum to all connected waterfalls"""
+    data = spectrum.astype("<f4").tobytes()
+    websockets = list(spectrum_websockets)
+    results = await asyncio.gather(
+        *(websocket.send_bytes(data) for websocket in websockets),
+        return_exceptions=True,
+    )
+    for websocket, result in zip(websockets, results):
+        if isinstance(result, Exception):
+            # The client disconnected, and the endpoint will clean up after it
+            logger.debug(f"Failed to send spectrum to {websocket.client}: {result!r}")
+
+
+class SpectrumPlayer:
+    """Generates spectra for all waterfalls, which can be paused and resumed"""
+
+    playing = binding.BindableProperty()
+
+    def __init__(self) -> None:
+        self.playing = True
+
+    async def run(self) -> None:
+        rng = np.random.default_rng()
+        while not app.is_stopped:
+            await asyncio.sleep(0.1)
+            if self.playing and spectrum_websockets:
+                await broadcast_spectrum(rng.normal(scale=1e-1, size=2048) ** 2)
+
+    def toggle(self) -> None:
+        self.playing = not self.playing
+
+
+player = SpectrumPlayer()
+app.on_startup(lambda: background_tasks.create(player.run(), name="spectrum_player"))
+
 
 class PlayWaterfallButton(ui.button):
-    """Button to play/pause sending spectra to the Waterfall element"""
+    """Button to play/pause the spectra that are sent to all Waterfall elements"""
 
-    def __init__(self, *args, icon="play_arrow", **kwargs) -> None:
-        self._task_queue = queue.Queue(1)
-        super().__init__(*args, icon="play_arrow", **kwargs)
-        self.on("click", self.toggle)
-        self.toggle()
-
-    def toggle(self):
-        if not self._task_queue.full():
-            self._task_queue.put(
-                background_tasks.create(play_spectra(self.parent_slot.parent))
-            )
-        else:
-            self._task_queue.get().cancel()
-        self.update()
-
-    def update(self):
-        if not self._task_queue.full():
-            with self.props.suspend_updates():
-                self.props("icon=play_arrow")
-        else:
-            with self.props.suspend_updates():
-                self.props("icon=pause")
-        super().update()
-
-    def __del__(self):
-        if self._task_queue.full():
-            self._task_queue.get().cancel()
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, icon="pause", **kwargs)
+        self.on("click", player.toggle)
+        self.bind_icon_from(
+            player, "playing", backward=lambda p: "pause" if p else "play_arrow"
+        )
 
 
 @ui.page("/")
@@ -60,32 +97,27 @@ def root() -> None:
             "num_time_samples": 250,
         }
 
-    with WaterfallWithToolbar(**app.storage.user["waterfall"]).bind_all_to(
+    waterfall_kwargs = app.storage.user["waterfall"]
+    waterfall_kwargs["spectrum_url"] = str(
+        ui.context.client.request.url.replace(
+            scheme="wss" if ui.context.client.request.url.scheme == "https" else "ws",
+            path="/spectrum_broadcast",
+            query="",
+            fragment="",
+        )
+    )
+    with WaterfallWithToolbar(**waterfall_kwargs).bind_all_to(
         app.storage.user["waterfall"]
     ) as waterfall:
         PlayWaterfallButton().classes("self-center").props("dense round")
+    waterfall.spectrum_rate_hz = 10
+    waterfall.sample_rate_hz = 10e6
+    waterfall.center_freq_hz = 0
 
     logger.debug(f"Initial waterfall props: {waterfall.props}")
     if len(app.storage.user["waterfall"].change_handlers) < 2:
         app.storage.user["waterfall"].on_change(
             lambda e: logger.debug(f"Stored waterfall state: {e.sender}")
-        )
-
-
-async def play_spectra(waterfall) -> None:
-    waterfall.spectrum_rate_hz = 10
-    waterfall.sample_rate_hz = 10e6
-    waterfall.center_freq_hz = 0
-    rng = np.random.default_rng()
-    while not app.is_stopped:
-        # await asyncio.sleep(1.0)
-        # for n in range(10):
-        #     waterfall.put_spectrum(
-        #         rng.normal(scale=1e-1, size=2048) ** 2,
-        #     )
-        await asyncio.sleep(0.1)
-        waterfall.put_spectrum(
-            rng.normal(scale=1e-1, size=2048) ** 2,
         )
 
 
