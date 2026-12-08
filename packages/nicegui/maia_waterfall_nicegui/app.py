@@ -15,6 +15,9 @@ _console_handler = logging.StreamHandler()
 _console_handler.setLevel(logging.DEBUG)
 logger.addHandler(_console_handler)
 
+# Rate at which spectra are produced, which the waterfall also needs to be told
+SPECTRUM_RATE_HZ = 10
+
 # Spectrum WebSocket connections from all waterfalls (browser tabs)
 spectrum_websockets: set[WebSocket] = set()
 
@@ -61,8 +64,21 @@ class SpectrumPlayer:
 
     async def run(self) -> None:
         rng = np.random.default_rng()
+        loop = asyncio.get_running_loop()
+        period = 1 / SPECTRUM_RATE_HZ
+        # Sleep until absolute deadlines on a regular grid instead of for a fixed
+        # time after each spectrum, so that the time spent generating and sending
+        # does not add to the interval and the real rate is SPECTRUM_RATE_HZ.
+        deadline = loop.time()
         while not app.is_stopped:
-            await asyncio.sleep(0.1)
+            deadline += period
+            delay = deadline - loop.time()
+            if delay < -period:
+                # More than one period behind (such as after a stall): continue
+                # from now instead of sending the missed spectra in a burst
+                deadline = loop.time()
+                delay = 0
+            await asyncio.sleep(max(delay, 0))
             if self.playing and spectrum_websockets:
                 await broadcast_spectrum(rng.normal(scale=1e-1, size=2048) ** 2)
 
@@ -110,7 +126,7 @@ def root() -> None:
         app.storage.user["waterfall"]
     ) as waterfall:
         PlayWaterfallButton().classes("self-center").props("dense round")
-    waterfall.spectrum_rate_hz = 10
+    waterfall.spectrum_rate_hz = SPECTRUM_RATE_HZ
     waterfall.sample_rate_hz = 10e6
     waterfall.center_freq_hz = 0
 

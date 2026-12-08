@@ -32,6 +32,7 @@ features = [
   'CustomEventInit',
   'HtmlCanvasElement',
   'MessageEvent',
+  'Performance',
   'WebSocket',
   'Window',
 ]

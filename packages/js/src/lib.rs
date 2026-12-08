@@ -8,7 +8,9 @@ use maia_wasm::waterfall::{Waterfall, WaterfallShape};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::prelude::*;
 
+mod throttle;
 mod websocket;
+use throttle::{DEFAULT_REANCHOR_FRACTION, Throttle};
 use websocket::{SpectrumHandler, WebSocketClient};
 
 fn colormap_from_string(colormap_str: &str) -> Result<Colormap, &str> {
@@ -221,11 +223,12 @@ impl SpectrumAverage {
     }
 }
 
-// Resample and average an incoming spectrum, then add it to the waterfall.
+// Resample and average an incoming spectrum, then add it to the waterfall
+// through the throttle, which releases spectra at the waterfall update rate.
 // This is shared by WaterfallJsAPI::put_waterfall_spectrum and spectrum
 // listening clients so that spectra take the same path no matter how they arrive.
 fn put_spectrum(
-    waterfall: &RefCell<Waterfall>,
+    throttle: &Throttle,
     averaged_spectrum: &RefCell<SpectrumAverage>,
     spectrum_linear: &js_sys::Float32Array,
 ) -> Result<(), JsValue> {
@@ -234,16 +237,13 @@ fn put_spectrum(
     let averaged_spectrum_linear = averaged_spectrum
         .borrow_mut()
         .add_spectrum(&resampled_spectrum_linear);
-    waterfall
-        .borrow_mut()
-        .put_waterfall_spectrum(&averaged_spectrum_linear);
+    throttle.push(averaged_spectrum_linear);
     Ok(())
 }
 
 #[derive(Clone)]
 struct WaterfallState {
     colormap: String,
-    last_spectrum_timestamp: f64,
     max_db: f32,
     min_db: f32,
     spectrum_url: Option<String>,
@@ -258,6 +258,7 @@ pub struct WaterfallJsAPI {
     canvas: Rc<web_sys::HtmlCanvasElement>,
     shape: WaterfallShape,
     averaged_spectrum: Rc<RefCell<SpectrumAverage>>,
+    throttle: Throttle,
     spectrum_client: Rc<RefCell<Option<WebSocketClient>>>,
     state: WaterfallState,
 }
@@ -322,49 +323,17 @@ impl WaterfallJsAPI {
         &mut self,
         spectrum_linear: &js_sys::Float32Array,
     ) -> Result<(), JsValue> {
-        put_spectrum(&self.waterfall, &self.averaged_spectrum, spectrum_linear)
+        put_spectrum(&self.throttle, &self.averaged_spectrum, spectrum_linear)
     }
 
-    // #[wasm_bindgen]
-    // pub fn put_waterfall_spectrum_throttled(
-    //     &mut self,
-    //     spectrum_linear: &js_sys::Float32Array,
-    // ) -> Result<(), JsValue> {
-    //     let update_interval_ms = self
-    //         .state
-    //         .update_rate_hz
-    //         .map_or(0.0, |r| 1000.0 / (r as f64));
-    //     let target_ts = self.state.last_spectrum_timestamp + update_interval_ms;
-    //     let window = web_sys::window().expect("should have a window in this context");
-    //     let performance = window
-    //         .performance()
-    //         .expect("performance should be available");
-    //     let now = performance.now();
-    //     let wait_ms = (target_ts - now) as i32;
-    //     web_sys::console::log_4(&"wait_ms:".into(), &js_sys::Number::from(wait_ms), &js_sys::Number::from(now), &js_sys::Number::from(update_interval_ms));
-    //     if wait_ms > 0 {
-    //         // we still have to wait, set a timeout
-    //         // let mut put_spectrum_cb = || {
-    //         //     self.put_waterfall_spectrum(spectrum_linear)
-    //         //         .expect("Failed to put spectrum")
-    //         // };
-    //         let put_spectrum_cb = Closure::once_into_js(move || {
-    //             self.put_waterfall_spectrum(spectrum_linear)
-    //                 .expect("Failed to put spectrum")
-    //         });
-    //         window.set_timeout_with_callback_and_timeout_and_arguments_0(
-    //             // js_sys::Function::closure_ref(&ScopedClosure::borrow_mut(&mut put_spectrum_cb)),
-    //             put_spectrum_cb,
-    //             wait_ms,
-    //         )?;
-    //         self.state.last_spectrum_timestamp = target_ts;
-    //     } else {
-    //         // we're behind / don't have to wait, immediately put the spectrum
-    //         self.put_waterfall_spectrum(spectrum_linear)?;
-    //         self.state.last_spectrum_timestamp = now;
-    //     }
-    //     Ok(())
-    // }
+    /// Number of spectra that are waiting to be released to the waterfall.
+    ///
+    /// Spectra are released at the rate `waterfall_update_rate_hz`. Without
+    /// an update rate they are not held.
+    #[wasm_bindgen(getter)]
+    pub fn queued_spectra(&self) -> usize {
+        self.throttle.queued()
+    }
 
     #[wasm_bindgen(getter)]
     pub fn num_freq_samples(&self) -> usize {
@@ -450,10 +419,10 @@ impl WaterfallJsAPI {
         self.spectrum_client.borrow_mut().take();
 
         // Set up spectrum handler function
-        let waterfall = Rc::clone(&self.waterfall);
+        let throttle = self.throttle.clone();
         let averaged_spectrum = Rc::clone(&self.averaged_spectrum);
         let handler: SpectrumHandler = Rc::new(move |spectrum_linear| {
-            put_spectrum(&waterfall, &averaged_spectrum, spectrum_linear)
+            put_spectrum(&throttle, &averaged_spectrum, spectrum_linear)
         });
 
         let (client, url) = match value {
@@ -526,6 +495,7 @@ impl WaterfallJsAPI {
             self.waterfall
                 .borrow_mut()
                 .set_waterfall_update_rate(value.unwrap_or(-1.0));
+            self.throttle.set_rate_hz(value);
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(self.state.update_rate_hz).as_ref());
             let event =
@@ -594,16 +564,24 @@ pub fn make_waterfall(
 
     maia_wasm::setup_render_loop(render_engine.clone(), waterfall.clone());
 
+    // The queue holds up to one screen of spectra
+    let throttle = Throttle::new(
+        Rc::clone(&window),
+        Rc::clone(&waterfall),
+        num_time_samples,
+        DEFAULT_REANCHOR_FRACTION,
+    )?;
+
     Ok(WaterfallJsAPI {
         waterfall: waterfall,
         render_engine: render_engine,
         canvas: canvas,
         shape: shape,
         averaged_spectrum: Rc::new(RefCell::new(SpectrumAverage::new(num_freq_samples, 1))),
+        throttle: throttle,
         spectrum_client: Rc::new(RefCell::new(None)),
         state: WaterfallState {
             colormap: "turbo".to_string(),
-            last_spectrum_timestamp: 0.0,
             max_db: 85.0,
             min_db: 35.0,
             spectrum_url: None,
