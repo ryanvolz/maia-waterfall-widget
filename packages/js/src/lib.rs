@@ -223,24 +223,6 @@ impl SpectrumAverage {
     }
 }
 
-// Resample and average an incoming spectrum, then add it to the waterfall
-// through the throttle, which releases spectra at the waterfall update rate.
-// This is shared by WaterfallJsAPI::put_waterfall_spectrum and spectrum
-// listening clients so that spectra take the same path no matter how they arrive.
-fn put_spectrum(
-    throttle: &Throttle,
-    averaged_spectrum: &RefCell<SpectrumAverage>,
-    spectrum_linear: &js_sys::Float32Array,
-) -> Result<(), JsValue> {
-    let resampled_spectrum_linear =
-        resample_spectrum(spectrum_linear, averaged_spectrum.borrow().n_freq)?;
-    let averaged_spectrum_linear = averaged_spectrum
-        .borrow_mut()
-        .add_spectrum(&resampled_spectrum_linear);
-    throttle.push(averaged_spectrum_linear);
-    Ok(())
-}
-
 #[derive(Clone)]
 struct WaterfallState {
     colormap: String,
@@ -250,80 +232,116 @@ struct WaterfallState {
     update_rate_hz: Option<f32>,
 }
 
-#[wasm_bindgen]
-#[derive(Clone)]
-pub struct WaterfallJsAPI {
+// Everything that a waterfall consists of, which is shared by all handles to it.
+//
+// The setters of `WaterfallJsAPI` take `&self` and use the `RefCell`s here, so
+// that Rust code that has a handle, such as a spectrum listening client, can use
+// exactly the setters that JavaScript uses. A handle is made from a
+// `Weak<Inner>` for that (see `set_spectrum_url`).
+//
+// Do not hold a borrow of any `RefCell` while dispatching an event on the
+// canvas. A listener of the event can call back into the waterfall before the
+// dispatch returns.
+struct Inner {
     waterfall: Rc<RefCell<Waterfall>>,
     render_engine: Rc<RefCell<RenderEngine>>,
     canvas: Rc<web_sys::HtmlCanvasElement>,
     shape: WaterfallShape,
-    averaged_spectrum: Rc<RefCell<SpectrumAverage>>,
+    averaged_spectrum: RefCell<SpectrumAverage>,
     throttle: Throttle,
-    spectrum_client: Rc<RefCell<Option<WebSocketClient>>>,
-    state: WaterfallState,
+    spectrum_client: RefCell<Option<WebSocketClient>>,
+    state: RefCell<WaterfallState>,
+}
+
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct WaterfallJsAPI {
+    inner: Rc<Inner>,
 }
 
 #[wasm_bindgen]
 impl WaterfallJsAPI {
     #[wasm_bindgen(getter)]
     pub fn averaging_count(&self) -> usize {
-        self.averaged_spectrum.borrow().n_time
+        self.inner.averaged_spectrum.borrow().n_time
     }
     #[wasm_bindgen(setter)]
-    pub fn set_averaging_count(&mut self, value: usize) -> Result<(), JsValue> {
-        if self.averaged_spectrum.borrow().n_time != value {
-            self.averaged_spectrum
+    pub fn set_averaging_count(&self, value: usize) -> Result<(), JsValue> {
+        if self.inner.averaged_spectrum.borrow().n_time != value {
+            self.inner
+                .averaged_spectrum
                 .borrow_mut()
                 .set_averaging_count(value)?;
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(value).as_ref());
             let event =
                 web_sys::CustomEvent::new_with_event_init_dict("AveragingCount", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn center_freq_hz(&self) -> f64 {
-        self.waterfall.borrow().get_freq_samprate().0
+        self.inner.waterfall.borrow().get_freq_samprate().0
     }
     #[wasm_bindgen(setter)]
     pub fn set_center_freq_hz(&self, value: f64) -> Result<(), JsValue> {
-        let mut waterfall = self.waterfall.borrow_mut();
+        let mut waterfall = self.inner.waterfall.borrow_mut();
         let sample_rate_hz = waterfall.get_freq_samprate().1;
-        waterfall.set_freq_samprate(value, sample_rate_hz, &mut self.render_engine.borrow_mut())?;
+        waterfall.set_freq_samprate(
+            value,
+            sample_rate_hz,
+            &mut self.inner.render_engine.borrow_mut(),
+        )?;
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn colormap(&self) -> String {
-        self.state.colormap.clone()
+        self.inner.state.borrow().colormap.clone()
     }
     #[wasm_bindgen(setter)]
-    pub fn set_colormap(&mut self, value: &str) -> Result<(), JsValue> {
+    pub fn set_colormap(&self, value: &str) -> Result<(), JsValue> {
         let cmap = colormap_from_string(value)?;
-        if self.state.colormap != value.to_string() {
-            self.state.colormap = value.to_string();
-            let mut render_engine = self.render_engine.borrow_mut();
-            self.waterfall
-                .borrow()
-                .load_colormap(&mut render_engine, cmap.colormap_as_slice())
-                .unwrap();
+        if self.inner.state.borrow().colormap != value {
+            self.inner.state.borrow_mut().colormap = value.to_string();
+            {
+                let mut render_engine = self.inner.render_engine.borrow_mut();
+                self.inner
+                    .waterfall
+                    .borrow()
+                    .load_colormap(&mut render_engine, cmap.colormap_as_slice())
+                    .unwrap();
+            }
             let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(self.state.colormap.clone()).as_ref());
+            event_init.set_detail(JsValue::from(value).as_ref());
             let event = web_sys::CustomEvent::new_with_event_init_dict("Colormap", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
+    /// Adds a spectrum to the waterfall.
+    ///
+    /// The spectrum is resampled to the number of frequency samples of the
+    /// waterfall and averaged with the previous spectra, and it is then
+    /// displayed at the rate `waterfall_update_rate_hz`. Spectra received by
+    /// the listener of `spectrum_url` are added in the same way.
     #[wasm_bindgen]
     pub fn put_waterfall_spectrum(
-        &mut self,
+        &self,
         spectrum_linear: &js_sys::Float32Array,
     ) -> Result<(), JsValue> {
-        put_spectrum(&self.throttle, &self.averaged_spectrum, spectrum_linear)
+        let n_freq = self.inner.averaged_spectrum.borrow().n_freq;
+        let resampled_spectrum_linear = resample_spectrum(spectrum_linear, n_freq)?;
+        let averaged_spectrum_linear = self
+            .inner
+            .averaged_spectrum
+            .borrow_mut()
+            .add_spectrum(&resampled_spectrum_linear);
+        self.inner.throttle.push(averaged_spectrum_linear);
+        Ok(())
     }
 
     /// Number of spectra that are waiting to be released to the waterfall.
@@ -332,24 +350,25 @@ impl WaterfallJsAPI {
     /// an update rate they are not held.
     #[wasm_bindgen(getter)]
     pub fn queued_spectra(&self) -> usize {
-        self.throttle.queued()
+        self.inner.throttle.queued()
     }
 
     #[wasm_bindgen(getter)]
     pub fn num_freq_samples(&self) -> usize {
-        self.shape.freq
+        self.inner.shape.freq
     }
 
     #[wasm_bindgen(getter)]
     pub fn num_time_samples(&self) -> usize {
-        self.shape.time
+        self.inner.shape.time
     }
 
     #[wasm_bindgen]
-    pub fn resize_canvas(&mut self) {
-        let mut engine = self.render_engine.borrow_mut();
+    pub fn resize_canvas(&self) {
+        let mut engine = self.inner.render_engine.borrow_mut();
         engine.resize_canvas().unwrap_or_default();
-        self.waterfall
+        self.inner
+            .waterfall
             .borrow_mut()
             .resize_canvas(&mut engine)
             .unwrap_or_default();
@@ -357,13 +376,17 @@ impl WaterfallJsAPI {
 
     #[wasm_bindgen(getter)]
     pub fn sample_rate_hz(&self) -> f64 {
-        self.waterfall.borrow().get_freq_samprate().1
+        self.inner.waterfall.borrow().get_freq_samprate().1
     }
     #[wasm_bindgen(setter)]
     pub fn set_sample_rate_hz(&self, value: f64) -> Result<(), JsValue> {
-        let mut waterfall = self.waterfall.borrow_mut();
+        let mut waterfall = self.inner.waterfall.borrow_mut();
         let center_freq_hz = waterfall.get_freq_samprate().0;
-        waterfall.set_freq_samprate(center_freq_hz, value, &mut self.render_engine.borrow_mut())?;
+        waterfall.set_freq_samprate(
+            center_freq_hz,
+            value,
+            &mut self.inner.render_engine.borrow_mut(),
+        )?;
         Ok(())
     }
 
@@ -373,32 +396,32 @@ impl WaterfallJsAPI {
         center_freq_hz: f64,
         sample_rate_hz: f64,
     ) -> Result<(), JsValue> {
-        let freq_samprate = self.waterfall.borrow().get_freq_samprate();
-        self.waterfall.borrow_mut().set_freq_samprate(
+        let freq_samprate = self.inner.waterfall.borrow().get_freq_samprate();
+        self.inner.waterfall.borrow_mut().set_freq_samprate(
             center_freq_hz,
             sample_rate_hz,
-            &mut self.render_engine.borrow_mut(),
+            &mut self.inner.render_engine.borrow_mut(),
         )?;
         if center_freq_hz != freq_samprate.0 {
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(center_freq_hz).as_ref());
             let event =
                 web_sys::CustomEvent::new_with_event_init_dict("CenterFreqHz", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         if sample_rate_hz != freq_samprate.1 {
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(sample_rate_hz).as_ref());
             let event =
                 web_sys::CustomEvent::new_with_event_init_dict("SampleRateHz", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn spectrum_url(&self) -> Option<String> {
-        self.state.spectrum_url.clone()
+        self.inner.state.borrow().spectrum_url.clone()
     }
     /// Set the WebSocket URL from which spectra are received.
     ///
@@ -406,23 +429,25 @@ impl WaterfallJsAPI {
     /// spectra it receives through `put_waterfall_spectrum`. Setting `null`,
     /// `undefined`, or an empty string stops any existing client.
     #[wasm_bindgen(setter)]
-    pub fn set_spectrum_url(&mut self, value: Option<String>) -> Result<(), JsValue> {
+    pub fn set_spectrum_url(&self, value: Option<String>) -> Result<(), JsValue> {
         // Transform empty URL to None value
         let value = value.filter(|url| !url.is_empty());
 
         // Exit if the URL has not changed
-        if self.state.spectrum_url == value {
+        if self.inner.state.borrow().spectrum_url == value {
             return Ok(());
         }
 
         // Drop (and thus close) any existing client before starting a new one
-        self.spectrum_client.borrow_mut().take();
+        self.inner.spectrum_client.borrow_mut().take();
 
-        // Set up spectrum handler function
-        let throttle = self.throttle.clone();
-        let averaged_spectrum = Rc::clone(&self.averaged_spectrum);
-        let handler: SpectrumHandler = Rc::new(move |spectrum_linear| {
-            put_spectrum(&throttle, &averaged_spectrum, spectrum_linear)
+        // Set up spectrum handler function, which uses the waterfall like
+        // JavaScript does. It only has a weak reference to the waterfall because
+        // the waterfall owns the client that owns the handler.
+        let weak_inner = Rc::downgrade(&self.inner);
+        let handler: SpectrumHandler = Rc::new(move |spectrum_linear| match weak_inner.upgrade() {
+            Some(inner) => WaterfallJsAPI { inner }.put_waterfall_spectrum(spectrum_linear),
+            None => Ok(()),
         });
 
         let (client, url) = match value {
@@ -440,101 +465,102 @@ impl WaterfallJsAPI {
             },
             None => (None, None),
         };
-        *self.spectrum_client.borrow_mut() = client;
-        self.state.spectrum_url = url;
+        *self.inner.spectrum_client.borrow_mut() = client;
+        self.inner.state.borrow_mut().spectrum_url = url.clone();
         let event_init = web_sys::CustomEventInit::new();
-        event_init.set_detail(JsValue::from(self.state.spectrum_url.clone()).as_ref());
+        event_init.set_detail(JsValue::from(url).as_ref());
         let event =
             web_sys::CustomEvent::new_with_event_init_dict("SpectrumUrl", &event_init)?;
-        self.canvas.dispatch_event(&event)?;
+        self.inner.canvas.dispatch_event(&event)?;
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn waterfall_max_db(&self) -> f32 {
-        self.state.max_db
+        self.inner.state.borrow().max_db
     }
     #[wasm_bindgen(setter)]
-    pub fn set_waterfall_max_db(&mut self, value: f32) -> Result<(), JsValue> {
-        if self.state.max_db != value {
-            self.state.max_db = value;
-            self.waterfall.borrow_mut().set_waterfall_max(value);
+    pub fn set_waterfall_max_db(&self, value: f32) -> Result<(), JsValue> {
+        if self.inner.state.borrow().max_db != value {
+            self.inner.state.borrow_mut().max_db = value;
+            self.inner.waterfall.borrow_mut().set_waterfall_max(value);
             let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(self.state.max_db).as_ref());
+            event_init.set_detail(JsValue::from(value).as_ref());
             let event = web_sys::CustomEvent::new_with_event_init_dict("MaxDb", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn waterfall_min_db(&self) -> f32 {
-        self.state.min_db
+        self.inner.state.borrow().min_db
     }
     #[wasm_bindgen(setter)]
-    pub fn set_waterfall_min_db(&mut self, value: f32) -> Result<(), JsValue> {
-        if self.state.min_db != value {
-            self.state.min_db = value;
-            self.waterfall.borrow_mut().set_waterfall_min(value);
+    pub fn set_waterfall_min_db(&self, value: f32) -> Result<(), JsValue> {
+        if self.inner.state.borrow().min_db != value {
+            self.inner.state.borrow_mut().min_db = value;
+            self.inner.waterfall.borrow_mut().set_waterfall_min(value);
             let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(self.state.min_db).as_ref());
+            event_init.set_detail(JsValue::from(value).as_ref());
             let event = web_sys::CustomEvent::new_with_event_init_dict("MinDb", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn waterfall_update_rate_hz(&self) -> Option<f32> {
-        self.state.update_rate_hz
+        self.inner.state.borrow().update_rate_hz
     }
     #[wasm_bindgen(setter)]
-    pub fn set_waterfall_update_rate_hz(&mut self, value: Option<f32>) -> Result<(), JsValue> {
-        if self.state.update_rate_hz != value {
-            self.state.update_rate_hz = value;
-            self.waterfall
+    pub fn set_waterfall_update_rate_hz(&self, value: Option<f32>) -> Result<(), JsValue> {
+        if self.inner.state.borrow().update_rate_hz != value {
+            self.inner.state.borrow_mut().update_rate_hz = value;
+            self.inner
+                .waterfall
                 .borrow_mut()
                 .set_waterfall_update_rate(value.unwrap_or(-1.0));
-            self.throttle.set_rate_hz(value);
+            self.inner.throttle.set_rate_hz(value);
             let event_init = web_sys::CustomEventInit::new();
-            event_init.set_detail(JsValue::from(self.state.update_rate_hz).as_ref());
+            event_init.set_detail(JsValue::from(value).as_ref());
             let event =
                 web_sys::CustomEvent::new_with_event_init_dict("UpdateRateHz", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn spectrum_visible(&self) -> bool {
-        self.waterfall.borrow().is_spectrum_visible()
+        self.inner.waterfall.borrow().is_spectrum_visible()
     }
     #[wasm_bindgen(setter)]
     pub fn set_spectrum_visible(&self, value: bool) -> Result<(), JsValue> {
-        if self.waterfall.borrow().is_spectrum_visible() != value {
-            self.waterfall.borrow_mut().set_spectrum_visible(value);
+        if self.inner.waterfall.borrow().is_spectrum_visible() != value {
+            self.inner.waterfall.borrow_mut().set_spectrum_visible(value);
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(value).as_ref());
             let event =
                 web_sys::CustomEvent::new_with_event_init_dict("SpectrumVisible", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
 
     #[wasm_bindgen(getter)]
     pub fn waterfall_visible(&self) -> bool {
-        self.waterfall.borrow().is_waterfall_visible()
+        self.inner.waterfall.borrow().is_waterfall_visible()
     }
     #[wasm_bindgen(setter)]
     pub fn set_waterfall_visible(&self, value: bool) -> Result<(), JsValue> {
-        if self.waterfall.borrow().is_waterfall_visible() != value {
-            self.waterfall.borrow_mut().set_waterfall_visible(value);
+        if self.inner.waterfall.borrow().is_waterfall_visible() != value {
+            self.inner.waterfall.borrow_mut().set_waterfall_visible(value);
             let event_init = web_sys::CustomEventInit::new();
             event_init.set_detail(JsValue::from(value).as_ref());
             let event =
                 web_sys::CustomEvent::new_with_event_init_dict("WaterfallVisible", &event_init)?;
-            self.canvas.dispatch_event(&event)?;
+            self.inner.canvas.dispatch_event(&event)?;
         }
         Ok(())
     }
@@ -573,19 +599,21 @@ pub fn make_waterfall(
     )?;
 
     Ok(WaterfallJsAPI {
-        waterfall: waterfall,
-        render_engine: render_engine,
-        canvas: canvas,
-        shape: shape,
-        averaged_spectrum: Rc::new(RefCell::new(SpectrumAverage::new(num_freq_samples, 1))),
-        throttle: throttle,
-        spectrum_client: Rc::new(RefCell::new(None)),
-        state: WaterfallState {
-            colormap: "turbo".to_string(),
-            max_db: 85.0,
-            min_db: 35.0,
-            spectrum_url: None,
-            update_rate_hz: None,
-        },
+        inner: Rc::new(Inner {
+            waterfall,
+            render_engine,
+            canvas,
+            shape,
+            averaged_spectrum: RefCell::new(SpectrumAverage::new(num_freq_samples, 1)),
+            throttle,
+            spectrum_client: RefCell::new(None),
+            state: RefCell::new(WaterfallState {
+                colormap: "turbo".to_string(),
+                max_db: 85.0,
+                min_db: 35.0,
+                spectrum_url: None,
+                update_rate_hz: None,
+            }),
+        }),
     })
 }
