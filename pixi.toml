@@ -10,6 +10,7 @@ default = { features = ["js", "widget"], solve-group = "default" }
 clean = { features = ["clean"], no-default-feature = true }
 js = { features = ["js"], solve-group = "default", no-default-feature = true }
 js-dev = { features = ["js-dev"], solve-group = "default", no-default-feature = true }
+mqtt-example = { features = ["mqtt-example"], solve-group = "mqtt-example", no-default-feature = true }
 nicegui = { features = ["nicegui"], solve-group = "default", no-default-feature = true }
 nicegui-dev = { features = ["nicegui-dev"], solve-group = "default", no-default-feature = true }
 widget = { features = ["widget"], solve-group = "default", no-default-feature = true }
@@ -56,6 +57,16 @@ description = "Update rust dependencies"
 cmd = "npm publish ./.pixi/envs/default/lib/node_modules/maia-waterfall"
 depends-on = [{ task = "js-build", environment = "default" }]
 description = "Publish maia-waterfall Javascript package to npm"
+
+[feature.mqtt-example.dependencies]
+numpy = "*"
+paho-mqtt = "*"
+pillow = "*"
+
+[feature.mqtt-example.tasks.mqtt-example]
+cmd = "python mqtt_spectra.py"
+cwd = "examples/mqtt_spectra"
+description = "Publish spectra from an image to an MQTT broker (started in Docker if needed), for testing the MQTT spectrum listener"
 
 [feature.nicegui.dependencies]
 maia-waterfall-nicegui = { path = "packages/nicegui" }

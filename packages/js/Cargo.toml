@@ -20,6 +20,10 @@ maia-wasm = { git = "https://github.com/ryanvolz/maia-sdr.git", branch = "waterf
 wasm-bindgen = "0.2"
 realfft = "3.5.0"
 itertools = "0.15.0"
+# Pre-1.0 and releasing often, so the version is pinned
+mqtt5-protocol = "=0.17.1"
+serde_json = "1"
+base64 = "0.22"
 
 [dependencies.web-sys]
 version = "0.3.72"

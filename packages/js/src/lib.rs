@@ -4,17 +4,22 @@
 use maia_wasm::render::RenderEngine;
 use maia_wasm::ui::colormap::Colormap;
 use maia_wasm::waterfall::{Waterfall, WaterfallShape};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use wasm_bindgen::prelude::*;
 
 mod average;
+mod mqtt;
 mod resample;
+mod spectrum_client;
 mod throttle;
 mod websocket;
 use average::SpectrumAverage;
 use resample::resample_spectrum;
+use spectrum_client::{SpectrumClient, SpectrumHandler};
 use throttle::{DEFAULT_REANCHOR_FRACTION, Throttle};
-use websocket::{SpectrumHandler, WebSocketClient};
 
 fn colormap_from_string(colormap_str: &str) -> Result<Colormap, &str> {
     match colormap_str {
@@ -51,7 +56,10 @@ struct Inner {
     shape: WaterfallShape,
     averaged_spectrum: RefCell<SpectrumAverage>,
     throttle: Throttle,
-    spectrum_client: RefCell<Option<WebSocketClient>>,
+    // Only one client at a time receives spectra, or none
+    spectrum_client: RefCell<Option<SpectrumClient>>,
+    // Shared with the client, so changing it takes effect on the next spectrum
+    subchannel_idx: Rc<Cell<usize>>,
     state: RefCell<WaterfallState>,
 }
 
@@ -227,11 +235,25 @@ impl WaterfallJsAPI {
     pub fn spectrum_url(&self) -> Option<String> {
         self.inner.state.borrow().spectrum_url.clone()
     }
-    /// Set the WebSocket URL from which spectra are received.
+    /// Set the URL from which spectra are received.
     ///
-    /// A `ws://` or `wss://` URL starts a WebSocket client that sends the
-    /// spectra it receives through `put_waterfall_spectrum`. Setting `null`,
-    /// `undefined`, or an empty string stops any existing client.
+    /// The URL selects the kind of client that listens for spectra, and only
+    /// one client listens at a time:
+    ///
+    /// - `ws://host:port/path` or `wss://host:port/path` receives spectra that
+    ///   a WebSocket server sends as binary messages of little-endian `f32`
+    ///   linear power.
+    /// - `mqtt://host:port/topic` or `mqtts://host:port/topic` receives
+    ///   spectra from an MQTT 5 broker, in the "f32buffer" or "radiohound"
+    ///   message format, which come with the center frequency, sample rate and
+    ///   update rate that the waterfall then uses. The topic is the path
+    ///   after the first `/` and can have the wildcards `+` and `#`. A browser
+    ///   cannot connect to a broker with plain MQTT, so this connects with MQTT
+    ///   over WebSocket, to `ws://host:port/mqtt` (or `wss://` for `mqtts://`).
+    ///   The port is the one the broker listens on for WebSocket connections.
+    ///
+    /// Setting `null`, `undefined`, or an empty string stops any existing
+    /// client. A URL of any other kind is refused with a warning.
     #[wasm_bindgen(setter)]
     pub fn set_spectrum_url(&self, value: Option<String>) -> Result<(), JsValue> {
         // Transform empty URL to None value
@@ -249,19 +271,53 @@ impl WaterfallJsAPI {
         // JavaScript does. It only has a weak reference to the waterfall because
         // the waterfall owns the client that owns the handler.
         let weak_inner = Rc::downgrade(&self.inner);
-        let handler: SpectrumHandler = Rc::new(move |spectrum_linear| match weak_inner.upgrade() {
-            Some(inner) => WaterfallJsAPI { inner }.put_waterfall_spectrum(spectrum_linear),
-            None => Ok(()),
+        let handler: SpectrumHandler = Rc::new(move |spectrum| {
+            let Some(inner) = weak_inner.upgrade() else {
+                return Ok(());
+            };
+            let waterfall = WaterfallJsAPI { inner };
+            // Settings that come with the spectrum. A problem with one of them
+            // does not keep the spectrum from being shown.
+            let metadata = &spectrum.metadata;
+            if metadata.center_freq_hz.is_some() || metadata.sample_rate_hz.is_some() {
+                let center_freq_hz = metadata.center_freq_hz.unwrap_or(waterfall.center_freq_hz());
+                let sample_rate_hz = metadata.sample_rate_hz.unwrap_or(waterfall.sample_rate_hz());
+                if center_freq_hz != waterfall.center_freq_hz()
+                    || sample_rate_hz != waterfall.sample_rate_hz()
+                {
+                    if let Err(e) = waterfall.set_freq_samprate(center_freq_hz, sample_rate_hz) {
+                        web_sys::console::warn_2(&"maia-waterfall: cannot set the frequency and sample rate from the spectrum:".into(), &e);
+                    }
+                }
+            }
+            if let Some(update_rate_hz) = metadata.update_rate_hz {
+                if let Err(e) = waterfall.set_waterfall_update_rate_hz(Some(update_rate_hz as f32)) {
+                    web_sys::console::warn_2(&"maia-waterfall: cannot set the update rate from the spectrum:".into(), &e);
+                }
+            }
+            waterfall.put_waterfall_spectrum(&js_sys::Float32Array::from(&spectrum.samples[..]))
         });
 
         let (client, url) = match value {
             Some(url) if url.starts_with("ws://") || url.starts_with("wss://") => {
-                (Some(WebSocketClient::start(url.clone(), handler)?), Some(url))
+                (Some(websocket::start(url.clone(), handler)?), Some(url))
+            },
+            Some(url) if url.starts_with("mqtt://") || url.starts_with("mqtts://") => {
+                match mqtt::start(&url, Rc::clone(&self.inner.subchannel_idx), handler) {
+                    Ok(client) => (Some(client), Some(url)),
+                    Err(message) => {
+                        web_sys::console::warn_1(
+                            &format!("maia-waterfall: not starting client for {url}: {message}")
+                                .into(),
+                        );
+                        (None, None)
+                    }
+                }
             },
             Some(url) => {
                 web_sys::console::warn_1(
                     &format!(
-                        "spectrum_url must start with ws:// or wss://, not starting client: {url}"
+                        "spectrum_url must start with ws://, wss://, mqtt://, or mqtts://, not starting client: {url}"
                     )
                     .into(),
                 );
@@ -273,6 +329,20 @@ impl WaterfallJsAPI {
         self.inner.state.borrow_mut().spectrum_url = url.clone();
         self.inner.dispatch_event("SpectrumUrl", url)?;
         Ok(())
+    }
+
+    /// Which subchannel of a spectrum that has several is shown.
+    ///
+    /// Only spectra that come from an MQTT client can have more than one
+    /// subchannel, and the index wraps around to the number of subchannels
+    /// that a message has.
+    #[wasm_bindgen(getter)]
+    pub fn subchannel_idx(&self) -> usize {
+        self.inner.subchannel_idx.get()
+    }
+    #[wasm_bindgen(setter)]
+    pub fn set_subchannel_idx(&self, value: usize) {
+        self.inner.subchannel_idx.set(value);
     }
 
     #[wasm_bindgen(getter)]
@@ -389,6 +459,7 @@ pub fn make_waterfall(
             averaged_spectrum: RefCell::new(SpectrumAverage::new(num_freq_samples, 1)),
             throttle,
             spectrum_client: RefCell::new(None),
+            subchannel_idx: Rc::new(Cell::new(0)),
             state: RefCell::new(WaterfallState {
                 colormap: "turbo".to_string(),
                 max_db: 85.0,
