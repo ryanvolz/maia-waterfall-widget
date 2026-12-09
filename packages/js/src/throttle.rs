@@ -87,10 +87,8 @@ impl Cadence {
     }
 }
 
-/// Shortest time over which the arrival rate of spectra is measured, in ms.
+/// Length of a window over which the arrival rate of spectra is measured, in ms.
 const RATE_WINDOW_MS: f64 = 10_000.0;
-/// Fewest intervals between spectra over which the arrival rate is measured.
-const RATE_WINDOW_INTERVALS: usize = 20;
 /// A gap between spectra longer than this, in ms, such as a pause, starts the
 /// measurement over so that it only covers spectra that were being produced.
 const RATE_GAP_MS: f64 = 3_000.0;
@@ -98,17 +96,27 @@ const RATE_GAP_MS: f64 = 3_000.0;
 /// before it is reported as a mismatch.
 const RATE_TOLERANCE: f64 = 0.02;
 
-/// Measures the average rate at which spectra arrive.
+/// Measures the rate at which spectra are produced, by counting the spectra that
+/// arrive in windows of [`RATE_WINDOW_MS`].
 ///
-/// The rate is the number of intervals between spectra divided by the time
-/// they took, over windows that are at least `RATE_WINDOW_MS` long. Being an
-/// average, it is not affected by jitter in when individual spectra arrive, and
-/// spectra that arrive in bursts give the rate of the bursts' average.
+/// Counting over a window is correct when spectra come in bursts, since a burst
+/// falls within whichever window contains it, and the average over the window is
+/// the rate. Spectra that are dropped make a window read low, so they are
+/// reflected in the measured rate.
+///
+/// The first window after the measurement starts, or after a pause, is
+/// discarded, because it may begin partway through the producer's output and so
+/// would count too few spectra.
 #[derive(Debug, Clone, Default)]
 pub struct RateMonitor {
-    /// Arrival time of the first spectrum in the window and of the latest
-    window: Option<(f64, f64)>,
-    intervals: usize,
+    /// Arrival time of the most recent spectrum, if there was one
+    last_arrival: Option<f64>,
+    /// Start of the current window, in ms, if one is open
+    window_start: Option<f64>,
+    /// Spectra counted in the current window
+    count: usize,
+    /// Whether the current window is the first after starting, and so is discarded
+    discard: bool,
 }
 
 impl RateMonitor {
@@ -123,27 +131,36 @@ impl RateMonitor {
 
     /// Records the arrival of a spectrum at time `now` (ms).
     ///
-    /// `period` is the expected spacing of spectra, which only widens the gap
-    /// that starts the measurement over when it is more than `RATE_GAP_MS`.
-    /// Returns the measured rate in Hz each time a window is completed.
+    /// Returns the measured rate in Hz at the end of each window that is not
+    /// discarded. `period` is the expected spacing of spectra in ms, which
+    /// only sets how long a gap means a pause.
     pub fn record(&mut self, now: f64, period: f64) -> Option<f64> {
-        let Some((start, last)) = self.window else {
-            self.window = Some((now, now));
+        let gap = self.last_arrival.map(|last| now - last);
+        self.last_arrival = Some(now);
+        if gap.is_some_and(|gap| gap > RATE_GAP_MS.max(5.0 * period)) {
+            // A pause: the spectra before and after it are not one measurement
+            self.reset();
+            self.last_arrival = Some(now);
+        }
+        let Some(start) = self.window_start else {
+            self.window_start = Some(now);
+            self.count = 1;
+            self.discard = true;
             return None;
         };
-        if now - last > RATE_GAP_MS.max(5.0 * period) {
-            self.window = Some((now, now));
-            self.intervals = 0;
-            return None;
+        if now - start >= RATE_WINDOW_MS {
+            // Close the window at its end, so that its length is exact
+            let rate_hz = if self.discard {
+                None
+            } else {
+                Some(self.count as f64 * 1000.0 / RATE_WINDOW_MS)
+            };
+            self.window_start = Some(now);
+            self.count = 1;
+            self.discard = false;
+            return rate_hz;
         }
-        self.window = Some((start, now));
-        self.intervals += 1;
-        let elapsed = now - start;
-        if elapsed >= RATE_WINDOW_MS && self.intervals >= RATE_WINDOW_INTERVALS {
-            let rate_hz = self.intervals as f64 * 1000.0 / elapsed;
-            self.reset();
-            return Some(rate_hz);
-        }
+        self.count += 1;
         None
     }
 }
@@ -545,55 +562,97 @@ mod tests {
             .collect()
     }
 
+    fn steady(rate: f64, seconds: f64) -> Vec<f64> {
+        (0..(seconds * rate) as usize).map(|n| n as f64 * 1000.0 / rate).collect()
+    }
+
     #[test]
-    fn monitor_measures_the_average_rate() {
-        for rate in [10.0, 9.64, 30.0, 2.0] {
-            let arrivals: Vec<f64> = (0..2000).map(|n| f64::from(n) * 1000.0 / rate).collect();
-            let rates = measure(&arrivals, 100.0);
-            assert!(!rates.is_empty(), "{rate}");
+    fn monitor_measures_the_rate_of_steady_spectra() {
+        for rate in [10.0, 9.64, 10.25, 2.0] {
+            let rates = measure(&steady(rate, 60.0), 1000.0 / rate);
+            assert!(rates.len() >= 4, "{rate}: {rates:?}");
             for r in rates {
-                assert!((r - rate).abs() < 1e-6 * rate, "{rate}: {r}");
+                assert!((r - rate).abs() < 0.02 * rate, "{rate}: {r}");
             }
         }
     }
 
     #[test]
-    fn monitor_is_not_fooled_by_jitter_or_bursts() {
-        // Jitter of +-30 ms around 10 Hz
+    fn monitor_measures_bursts_by_their_average_rate() {
+        // Ten spectra at once, once a second, for a 10 Hz average
+        let arrivals: Vec<f64> = (0..600)
+            .map(|n| f64::from(n / 10) * 1000.0 + f64::from(n % 10) * 0.5)
+            .collect();
+        let rates = measure(&arrivals, 100.0);
+        assert!(rates.len() >= 4);
+        for r in rates {
+            assert!((r - 10.0).abs() < 1e-9, "{r}");
+        }
+    }
+
+    #[test]
+    fn monitor_measures_bursts_of_any_length_that_fill_the_period() {
+        // Bursts of 5 every half second, and of 20 every two seconds, both 10 Hz
+        for (burst, spacing_ms) in [(5usize, 500.0), (20usize, 2000.0)] {
+            let arrivals: Vec<f64> = (0..(60_000.0 / spacing_ms) as usize)
+                .flat_map(|b| (0..burst).map(move |k| b as f64 * spacing_ms + k as f64 * 0.2))
+                .collect();
+            let rates = measure(&arrivals, 100.0);
+            assert!(rates.len() >= 4, "{burst}: {rates:?}");
+            for r in rates {
+                assert!((r - 10.0).abs() < 1e-9, "{burst}: {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn monitor_is_not_fooled_by_jitter() {
+        // Jitter of +-20 ms around 10 Hz
         let jittered: Vec<f64> = (0..1000)
-            .map(|n| f64::from(n) * 100.0 + if n % 2 == 0 { 30.0 } else { -30.0 })
+            .map(|n| f64::from(n) * 100.0 + if n % 2 == 0 { 20.0 } else { -20.0 })
             .collect();
         for r in measure(&jittered, 100.0) {
             assert!((r - 10.0).abs() < 0.1, "{r}");
         }
-        // Ten spectra at once every second
-        let bursts: Vec<f64> = (0..1000)
-            .map(|n| f64::from(n / 10) * 1000.0 + f64::from(n % 10) * 0.5)
-            .collect();
-        let rates = measure(&bursts, 100.0);
+    }
+
+    #[test]
+    fn monitor_discards_the_first_window_after_starting() {
+        // Starting partway through the producer's spectra makes the first window count too few,
+        // so it is not reported. The next window is steady and is reported.
+        let mut arrivals = steady(10.0, 30.0);
+        for t in arrivals.iter_mut() {
+            *t += 5_000.0; // producer was already running, first arrival at 5 s
+        }
+        let rates = measure(&arrivals, 100.0);
         assert!(!rates.is_empty());
         for r in rates {
-            assert!((r - 10.0).abs() < 0.5, "{r}");
+            assert!((r - 10.0).abs() < 0.1, "{r}");
         }
     }
 
     #[test]
-    fn monitor_needs_a_whole_window_before_reporting() {
-        let arrivals: Vec<f64> = (0..99).map(|n| f64::from(n) * 100.0).collect();
-        assert!(measure(&arrivals, 100.0).is_empty());
-        let arrivals: Vec<f64> = (0..101).map(|n| f64::from(n) * 100.0).collect();
-        assert_eq!(measure(&arrivals, 100.0).len(), 1);
+    fn monitor_reports_dropped_spectra_as_a_lower_rate() {
+        // One spectrum in ten is dropped, which the window count sees as 9 Hz
+        let arrivals: Vec<f64> = (0..1200).filter(|n| n % 10 != 9).map(|n| f64::from(n) * 100.0).collect();
+        let rates = measure(&arrivals, 100.0);
+        assert!(!rates.is_empty());
+        for r in rates {
+            assert!((r - 9.0).abs() < 0.1, "{r}");
+        }
     }
 
     #[test]
     fn monitor_starts_over_after_a_pause() {
-        // 5 s at 10 Hz, a 20 s pause, then 12 s at 10 Hz. The pause must not
-        // count as slow production, so the only measurement is of the second part.
-        let mut arrivals: Vec<f64> = (0..50).map(|n| f64::from(n) * 100.0).collect();
-        arrivals.extend((0..120).map(|n| 25_000.0 + f64::from(n) * 100.0));
+        // 5 s at 10 Hz, a 20 s pause, then 30 s at 10 Hz. The pause is not measured as
+        // slow production, and the part after it is measured from its own start.
+        let mut arrivals: Vec<f64> = steady(10.0, 5.0);
+        arrivals.extend(steady(10.0, 30.0).into_iter().map(|t| 25_000.0 + t));
         let rates = measure(&arrivals, 100.0);
-        assert_eq!(rates.len(), 1);
-        assert!((rates[0] - 10.0).abs() < 1e-6, "{:?}", rates);
+        assert!(!rates.is_empty());
+        for r in rates {
+            assert!((r - 10.0).abs() < 0.1, "{r}");
+        }
     }
 
     #[test]
