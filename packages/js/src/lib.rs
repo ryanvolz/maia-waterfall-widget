@@ -63,19 +63,41 @@ struct Inner {
     state: RefCell<WaterfallState>,
 }
 
+/// Dispatches an event on the canvas, which is how the waterfall tells the
+/// component that contains it that a setting has changed or that the user should
+/// be told something.
+///
+/// Call this without holding a borrow of any of the `RefCell`s, because a
+/// listener can call back into the waterfall.
+fn dispatch_event(
+    canvas: &web_sys::HtmlCanvasElement,
+    name: &str,
+    detail: impl Into<JsValue>,
+) -> Result<(), JsValue> {
+    let event_init = web_sys::CustomEventInit::new();
+    event_init.set_detail(&detail.into());
+    let event = web_sys::CustomEvent::new_with_event_init_dict(name, &event_init)?;
+    canvas.dispatch_event(&event)?;
+    Ok(())
+}
+
 impl Inner {
-    /// Dispatches an event on the canvas that tells listeners (such as the
-    /// component that contains the waterfall) that a setting has changed.
-    ///
-    /// Call this without holding a borrow of any of the `RefCell`s, because a
-    /// listener can call back into the waterfall.
     fn dispatch_event(&self, name: &str, detail: impl Into<JsValue>) -> Result<(), JsValue> {
-        let event_init = web_sys::CustomEventInit::new();
-        event_init.set_detail(&detail.into());
-        let event = web_sys::CustomEvent::new_with_event_init_dict(name, &event_init)?;
-        self.canvas.dispatch_event(&event)?;
-        Ok(())
+        dispatch_event(&self.canvas, name, detail)
     }
+}
+
+/// Tells the user something about the waterfall, such as a rate that does not
+/// match the spectra, or a listener that lost its connection.
+///
+/// The `Notification` event has a detail of `{ kind, message }`, where `kind` is
+/// `"info"`, `"warning"` or `"error"`. `Waterfall.vue` shows it as a pop-up
+/// notification.
+fn notify(canvas: &web_sys::HtmlCanvasElement, kind: &str, message: &str) -> Result<(), JsValue> {
+    let detail = js_sys::Object::new();
+    js_sys::Reflect::set(&detail, &"kind".into(), &kind.into())?;
+    js_sys::Reflect::set(&detail, &"message".into(), &message.into())?;
+    dispatch_event(canvas, "Notification", detail)
 }
 
 #[wasm_bindgen]
@@ -443,9 +465,15 @@ pub fn make_waterfall(
     maia_wasm::setup_render_loop(render_engine.clone(), waterfall.clone());
 
     // The queue holds up to one screen of spectra
+    let notify_canvas = Rc::clone(&canvas);
     let throttle = Throttle::new(
         Rc::clone(&window),
         Rc::clone(&waterfall),
+        Box::new(move |kind, message| {
+            if let Err(e) = notify(&notify_canvas, kind, message) {
+                web_sys::console::error_1(&e);
+            }
+        }),
         num_time_samples,
         DEFAULT_REANCHOR_FRACTION,
     )?;

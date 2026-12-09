@@ -165,8 +165,13 @@ pub struct Throttle {
     inner: Rc<Inner>,
 }
 
+/// Receives a notice for the user, as a kind (`"info"`, `"warning"` or `"error"`)
+/// and a message.
+pub type Notifier = Box<dyn Fn(&str, &str)>;
+
 struct Inner {
     waterfall: Rc<RefCell<Waterfall>>,
+    notify: Notifier,
     window: Rc<web_sys::Window>,
     performance: web_sys::Performance,
     queue: RefCell<VecDeque<js_sys::Float32Array>>,
@@ -198,6 +203,7 @@ impl Throttle {
     pub fn new(
         window: Rc<web_sys::Window>,
         waterfall: Rc<RefCell<Waterfall>>,
+        notify: Notifier,
         capacity: usize,
         reanchor_fraction: f64,
     ) -> Result<Self, JsValue> {
@@ -206,6 +212,7 @@ impl Throttle {
             let weak = weak.clone();
             Inner {
                 waterfall,
+                notify,
                 window,
                 performance,
                 queue: RefCell::new(VecDeque::new()),
@@ -282,15 +289,15 @@ impl Inner {
         if !rate_mismatch(measured_hz, update_rate_hz) {
             self.rate_warned.set(false);
         } else if !self.rate_warned.replace(true) {
-            web_sys::console::warn_1(
-                &format!(
-                    "maia-waterfall: spectra are arriving at an average of {measured_hz:.2} Hz, \
-                     but the waterfall update rate is {update_rate_hz:.2} Hz. The display may \
-                     not scroll smoothly. Set the update rate to the rate that spectra are \
-                     really produced at, or correct the timing of the producer."
-                )
-                .into(),
+            // Not called while a borrow is held, so the notice can be handled by
+            // code that uses the waterfall
+            let message = format!(
+                "Spectra are arriving at an average of {measured_hz:.2} Hz, but the \
+                 waterfall update rate is {update_rate_hz:.2} Hz. The display may not \
+                 scroll smoothly. Set the update rate to the rate that spectra are \
+                 really produced at, or correct the timing of the producer."
             );
+            (self.notify)("warning", &message);
         }
     }
 

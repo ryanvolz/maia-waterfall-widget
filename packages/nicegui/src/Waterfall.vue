@@ -153,6 +153,24 @@ function handle_canvas_resize() {
     waterfall.value.resize_canvas?.();
 }
 
+// The waterfall reports things the user should know, such as a rate that does not
+// match the spectra, as Notification events with a detail of { kind, message }.
+// The kind is "info", "warning" or "error".
+function handle_notification(event) {
+    const { kind, message } = event.detail;
+    const type = ["info", "warning", "error"].includes(kind) ? kind : "info";
+    $q.notify({
+        type,
+        message,
+        // A notice with the same message replaces the one that is showing, instead of
+        // stacking up while the condition lasts
+        group: `waterfall-${type}-${message}`,
+        multiLine: true,
+        timeout: type === "error" ? 0 : 8000,
+        actions: [{ icon: "close", color: "white", round: true, dense: true, "aria-label": "Dismiss" }],
+    });
+}
+
 defineExpose({ put_spectrum, waterfall });
 </script>
 
@@ -163,6 +181,7 @@ defineExpose({ put_spectrum, waterfall });
             @CenterFreqHz="$emit('update:center-freq-hz', $event.detail)"
             @Colormap="$emit('update:colormap', $event.detail)" @MaxDb="$emit('update:max-db', $event.detail)"
             @MinDb="$emit('update:min-db', $event.detail)" @SampleRateHz="$emit('update:sample-rate-hz', $event.detail)"
+            @Notification="handle_notification"
             @SpectrumVisible="$emit('update:spectrum-visible', $event.detail)"
             @SpectrumUrl="$emit('update:spectrum-url', $event.detail)"
             @UpdateRateHz="$emit('update:spectrum-rate-hz', $event.detail)"
