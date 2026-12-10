@@ -15,12 +15,16 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 
-/// Delay before trying to reconnect after the connection is closed.
+/// Delay before the first reconnect attempt after a connection closes or a
+/// reconnect attempt fails to start.
 ///
 /// maia-wasm reconnects immediately, but that relies on the server always
-/// being there. Here the server may be unreachable, and an immediate retry
-/// would turn into a busy loop.
-const RECONNECT_DELAY_MS: i32 = 1000;
+/// being there. Here the server may be unreachable, so each failure doubles
+/// the delay, up to `RECONNECT_MAX_DELAY_MS`, to avoid a busy loop.
+const RECONNECT_INITIAL_DELAY_MS: i32 = 250;
+
+/// Longest delay between reconnect attempts.
+const RECONNECT_MAX_DELAY_MS: i32 = 10000;
 
 /// Settings of the waterfall that a spectrum can come with.
 ///
@@ -52,6 +56,17 @@ impl Spectrum {
 /// Callback that receives each spectrum that a client finds.
 pub type SpectrumHandler = Rc<dyn Fn(Spectrum) -> Result<(), JsValue>>;
 
+/// Whether a client is connected to its server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    Disconnected,
+}
+
+/// Callback that receives each change of the connection state of a client.
+pub type StateHandler = Rc<dyn Fn(ConnectionState)>;
+
 /// What the messages on a connection mean.
 ///
 /// The methods are called by a [`SpectrumClient`] on its connection, in this
@@ -80,6 +95,15 @@ pub trait SpectrumProtocol {
     /// The connection may not be open, so check `ws.ready_state()` before
     /// sending.
     fn on_stop(&self, _ws: &WebSocket) {}
+
+    /// Whether a connection that opens is ready to receive spectra.
+    ///
+    /// If `false`, the client does not report `Connected` when the WebSocket
+    /// opens, and the protocol reports it once it is ready (MQTT does this
+    /// after the subscription is granted).
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 /// WebSocket client that passes what it receives to a [`SpectrumProtocol`].
@@ -101,7 +125,11 @@ struct Inner {
     onreconnect: Closure<dyn Fn()>,
     websocket: RefCell<Option<WebSocket>>,
     reconnect_timer: Cell<Option<i32>>,
+    // Delay to use for the next reconnect attempt. Doubles on each attempt, and
+    // is reset when a connection opens.
+    reconnect_delay_ms: Cell<i32>,
     stopped: Cell<bool>,
+    on_state: StateHandler,
 }
 
 impl SpectrumClient {
@@ -113,6 +141,7 @@ impl SpectrumClient {
     pub fn start(
         url: String,
         protocol: impl SpectrumProtocol + 'static,
+        on_state: StateHandler,
     ) -> Result<Self, JsValue> {
         let inner = Rc::new_cyclic(|weak: &Weak<Inner>| {
             let weak_onopen = weak.clone();
@@ -124,10 +153,15 @@ impl SpectrumClient {
                 protocol: Box::new(protocol),
                 onopen: Closure::new(move |_: Event| {
                     if let Some(inner) = weak_onopen.upgrade() {
+                        // The connection is open, so the next outage starts over
+                        inner.reconnect_delay_ms.set(RECONNECT_INITIAL_DELAY_MS);
                         // Do not hold the borrow while the protocol runs
                         let ws = inner.websocket.borrow().clone();
                         if let Some(ws) = ws {
                             inner.protocol.on_open(&ws);
+                            if inner.protocol.is_ready() {
+                                (inner.on_state)(ConnectionState::Connected);
+                            }
                         }
                     }
                 }),
@@ -150,6 +184,9 @@ impl SpectrumClient {
                 onclose: Closure::new(move |_: CloseEvent| {
                     if let Some(inner) = weak_onclose.upgrade() {
                         inner.protocol.on_close();
+                        if !inner.stopped.get() {
+                            (inner.on_state)(ConnectionState::Disconnected);
+                        }
                         inner.schedule_reconnect();
                     }
                 }),
@@ -158,12 +195,17 @@ impl SpectrumClient {
                         inner.reconnect_timer.set(None);
                         if let Err(e) = inner.connect() {
                             web_sys::console::error_1(&e);
+                            // No close event follows a failed WebSocket::new,
+                            // so schedule the next attempt here
+                            inner.schedule_timer(inner.next_reconnect_delay());
                         }
                     }
                 }),
                 websocket: RefCell::new(None),
                 reconnect_timer: Cell::new(None),
+                reconnect_delay_ms: Cell::new(RECONNECT_INITIAL_DELAY_MS),
                 stopped: Cell::new(false),
+                on_state,
             }
         });
         inner.connect()?;
@@ -188,21 +230,36 @@ impl Inner {
         ws.set_onmessage(Some(self.onmessage.as_ref().unchecked_ref()));
         ws.set_onclose(Some(self.onclose.as_ref().unchecked_ref()));
         *self.websocket.borrow_mut() = Some(ws);
+        (self.on_state)(ConnectionState::Connecting);
         Ok(())
     }
 
     fn schedule_reconnect(&self) {
+        // The closed websocket is no longer needed
+        self.websocket.borrow_mut().take();
+        self.schedule_timer(self.next_reconnect_delay());
+    }
+
+    /// Returns the delay for the next reconnect attempt and doubles it for the
+    /// attempt after, up to `RECONNECT_MAX_DELAY_MS`.
+    fn next_reconnect_delay(&self) -> i32 {
+        let delay = self.reconnect_delay_ms.get();
+        self.reconnect_delay_ms
+            .set(delay.saturating_mul(2).min(RECONNECT_MAX_DELAY_MS));
+        delay
+    }
+
+    /// Schedules `onreconnect` after `delay_ms`, unless the client has stopped.
+    fn schedule_timer(&self, delay_ms: i32) {
         if self.stopped.get() {
             return;
         }
-        // The closed websocket is no longer needed
-        self.websocket.borrow_mut().take();
         let Some(window) = web_sys::window() else {
             return;
         };
         match window.set_timeout_with_callback_and_timeout_and_arguments_0(
             self.onreconnect.as_ref().unchecked_ref(),
-            RECONNECT_DELAY_MS,
+            delay_ms,
         ) {
             Ok(id) => self.reconnect_timer.set(Some(id)),
             Err(e) => web_sys::console::error_1(&e),

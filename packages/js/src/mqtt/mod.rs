@@ -16,7 +16,9 @@
 
 mod format;
 
-use crate::spectrum_client::{SpectrumClient, SpectrumHandler, SpectrumProtocol};
+use crate::spectrum_client::{
+    ConnectionState, SpectrumClient, SpectrumHandler, SpectrumProtocol, StateHandler,
+};
 use format::{MessageError, PacketReader, decode_message, parse_url};
 use mqtt5_protocol::QoS;
 use mqtt5_protocol::packet::connack::ConnAckPacket;
@@ -54,10 +56,11 @@ pub fn start(
     url: &str,
     subchannel_idx: Rc<Cell<usize>>,
     on_spectrum: SpectrumHandler,
+    on_state: StateHandler,
 ) -> Result<SpectrumClient, String> {
     let url = parse_url(url)?;
-    let protocol = MqttSpectra::new(url.topic, subchannel_idx, on_spectrum);
-    SpectrumClient::start(url.websocket_url, protocol)
+    let protocol = MqttSpectra::new(url.topic, subchannel_idx, on_spectrum, Rc::clone(&on_state));
+    SpectrumClient::start(url.websocket_url, protocol, on_state)
         .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
 }
 
@@ -69,6 +72,7 @@ struct Shared {
     topic: String,
     subchannel_idx: Rc<Cell<usize>>,
     on_spectrum: SpectrumHandler,
+    on_state: StateHandler,
     reader: RefCell<PacketReader>,
     // The connection that the ping timer sends on, while there is one
     websocket: RefCell<Option<WebSocket>>,
@@ -81,13 +85,19 @@ struct Shared {
 }
 
 impl MqttSpectra {
-    fn new(topic: String, subchannel_idx: Rc<Cell<usize>>, on_spectrum: SpectrumHandler) -> Self {
+    fn new(
+        topic: String,
+        subchannel_idx: Rc<Cell<usize>>,
+        on_spectrum: SpectrumHandler,
+        on_state: StateHandler,
+    ) -> Self {
         let shared = Rc::new_cyclic(|weak: &Weak<Shared>| {
             let weak = weak.clone();
             Shared {
                 topic,
                 subchannel_idx,
                 on_spectrum,
+                on_state,
                 reader: RefCell::new(PacketReader::new()),
                 websocket: RefCell::new(None),
                 ping_timer: Cell::new(None),
@@ -108,6 +118,11 @@ impl SpectrumProtocol for MqttSpectra {
     fn subprotocol(&self) -> Option<&str> {
         // The name of the WebSocket subprotocol that brokers ask for
         Some("mqtt")
+    }
+
+    fn is_ready(&self) -> bool {
+        // Connected is reported once the subscription is granted, not on open
+        false
     }
 
     fn on_open(&self, ws: &WebSocket) {
@@ -176,6 +191,14 @@ impl Shared {
         }
     }
 
+    /// Reports a refused connection or subscription, then closes the socket so
+    /// that the client reconnects. The close reports `Disconnected` again, and
+    /// the monitor ignores it.
+    fn refuse(&self, ws: &WebSocket) {
+        (self.on_state)(ConnectionState::Disconnected);
+        let _ = ws.close();
+    }
+
     fn send_ping(&self) {
         let ws = self.websocket.borrow().clone();
         if let Some(ws) = ws {
@@ -224,21 +247,29 @@ impl Shared {
                         .add_filter(self.topic.clone(), QoS::AtMostOnce);
                     self.send_packet(ws, &subscribe);
                 }
-                Ok(connack) => web_sys::console::error_1(
-                    &format!(
-                        "maia-waterfall: the MQTT broker refused the connection: {:?}",
-                        connack.reason_code
-                    )
-                    .into(),
-                ),
-                Err(e) => web_sys::console::error_1(
-                    &format!("maia-waterfall: cannot read the MQTT CONNACK: {e}").into(),
-                ),
+                Ok(connack) => {
+                    web_sys::console::error_1(
+                        &format!(
+                            "maia-waterfall: the MQTT broker refused the connection: {:?}",
+                            connack.reason_code
+                        )
+                        .into(),
+                    );
+                    self.refuse(ws);
+                }
+                Err(e) => {
+                    web_sys::console::error_1(
+                        &format!("maia-waterfall: cannot read the MQTT CONNACK: {e}").into(),
+                    );
+                    self.refuse(ws);
+                }
             },
             PacketType::SubAck => match SubAckPacket::decode_body_with_version(&mut body, &header, 5) {
                 Ok(suback) => {
+                    let mut granted = !suback.reason_codes.is_empty();
                     for code in &suback.reason_codes {
                         if !code.is_success() {
+                            granted = false;
                             web_sys::console::error_1(
                                 &format!(
                                     "maia-waterfall: the MQTT broker refused the subscription to {:?}: {code:?}",
@@ -248,10 +279,18 @@ impl Shared {
                             );
                         }
                     }
+                    if granted {
+                        (self.on_state)(ConnectionState::Connected);
+                    } else {
+                        self.refuse(ws);
+                    }
                 }
-                Err(e) => web_sys::console::error_1(
-                    &format!("maia-waterfall: cannot read the MQTT SUBACK: {e}").into(),
-                ),
+                Err(e) => {
+                    web_sys::console::error_1(
+                        &format!("maia-waterfall: cannot read the MQTT SUBACK: {e}").into(),
+                    );
+                    self.refuse(ws);
+                }
             },
             PacketType::Publish => {
                 match PublishPacket::decode_body_with_version(&mut body, &header, 5) {

@@ -10,7 +10,9 @@
 //! `Waterfall`, so that they can go through resampling and averaging first. The
 //! connection and its reconnection are handled by [`SpectrumClient`].
 
-use crate::spectrum_client::{Spectrum, SpectrumClient, SpectrumHandler, SpectrumProtocol};
+use crate::spectrum_client::{
+    Spectrum, SpectrumClient, SpectrumHandler, SpectrumProtocol, StateHandler,
+};
 use wasm_bindgen::prelude::*;
 use web_sys::WebSocket;
 
@@ -35,6 +37,12 @@ impl SpectrumProtocol for RawSpectra {
 }
 
 /// Starts a client that receives raw spectra from the WebSocket server at `url`.
-pub fn start(url: String, on_spectrum: SpectrumHandler) -> Result<SpectrumClient, JsValue> {
-    SpectrumClient::start(url, RawSpectra { on_spectrum })
+///
+/// `on_state` is told when the connection opens, closes, and is retried.
+pub fn start(
+    url: String,
+    on_spectrum: SpectrumHandler,
+    on_state: StateHandler,
+) -> Result<SpectrumClient, JsValue> {
+    SpectrumClient::start(url, RawSpectra { on_spectrum }, on_state)
 }

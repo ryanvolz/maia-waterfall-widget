@@ -38,6 +38,7 @@ const emit = defineEmits([
     "update:num-freq-samples",
     "update:num-time-samples",
     "update:sample-rate-hz",
+    "update:spectrum-connected",
     "update:spectrum-rate-hz",
     "update:spectrum-visible",
     "update:spectrum-url",
@@ -110,8 +111,17 @@ if (waterfallVisible.value !== props.waterfallVisible) {
     emit("update:waterfall-visible", waterfallVisible.value);
 }
 
+// A new instance starts disconnected. Emitting this also clears a stale value
+// after the waterfall is remounted.
+emit("update:spectrum-connected", false);
+
 const waterfallCanvasId = useId();
 const waterfall = ref(null);
+
+// Runtime state from the waterfall. Not stored in session storage.
+const spectrumConnected = ref(false);
+// Cleared on unmount, so that events from a removed instance are ignored
+let mounted = true;
 
 // For updating waterfall when the local settings refs change
 const update_from_local_refs = () => {
@@ -140,6 +150,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+    mounted = false;
+    waterfall.value?.stop_spectrum?.();
     waterfall.value = null;
 });
 
@@ -153,10 +165,18 @@ function handle_canvas_resize() {
     waterfall.value.resize_canvas?.();
 }
 
+// Called by the waterfall when the spectrum listener connects or disconnects
+function handle_connected(event) {
+    if (!mounted) return;
+    spectrumConnected.value = event.detail;
+    emit("update:spectrum-connected", event.detail);
+}
+
 // The waterfall reports things the user should know, such as a rate that does not
 // match the spectra, as Notification events with a detail of { kind, message }.
 // The kind is "info", "warning" or "error".
 function handle_notification(event) {
+    if (!mounted) return;
     const { kind, message } = event.detail;
     const type = ["info", "warning", "error"].includes(kind) ? kind : "info";
     $q.notify({
@@ -171,7 +191,7 @@ function handle_notification(event) {
     });
 }
 
-defineExpose({ put_spectrum, waterfall });
+defineExpose({ put_spectrum, spectrumConnected, waterfall });
 </script>
 
 <template>
@@ -182,9 +202,9 @@ defineExpose({ put_spectrum, waterfall });
             @Colormap="$emit('update:colormap', $event.detail)" @MaxDb="$emit('update:max-db', $event.detail)"
             @MinDb="$emit('update:min-db', $event.detail)"
             @Notification="handle_notification"
-            @SampleRateHz="$emit('update:sample-rate-hz', $event.detail)"
+            @SampleRateHz="$emit('update:sample-rate-hz', $event.detail)" @SpectrumConnected="handle_connected"
             @SpectrumVisible="$emit('update:spectrum-visible', $event.detail)"
-            @SpectrumUrl="$emit('update:spectrum-url', $event.detail)"
+            @SpectrumUrl="$emit('update:spectrum-url', $event.detail ?? '')"
             @UpdateRateHz="$emit('update:spectrum-rate-hz', $event.detail)"
             @WaterfallVisible="$emit('update:waterfall-visible', $event.detail)"
             :style="'user-select: none; -webkit-user-select: none; -ms-user-select: none;'" />

@@ -10,9 +10,10 @@ default = { features = ["js", "widget"], solve-group = "default" }
 clean = { features = ["clean"], no-default-feature = true }
 js = { features = ["js"], solve-group = "default", no-default-feature = true }
 js-dev = { features = ["js-dev"], solve-group = "default", no-default-feature = true }
-mqtt-example = { features = ["mqtt-example"], solve-group = "mqtt-example", no-default-feature = true }
+mqtt-example = { features = ["mqtt-example"], solve-group = "default", no-default-feature = true }
 nicegui = { features = ["nicegui"], solve-group = "default", no-default-feature = true }
 nicegui-dev = { features = ["nicegui-dev"], solve-group = "default", no-default-feature = true }
+nice-vibes = { features = ["nice-vibes"], solve-group = "nice-vibes", no-default-feature = true }
 widget = { features = ["widget"], solve-group = "default", no-default-feature = true }
 widget-dev = { features = ["widget-dev"], solve-group = "default", no-default-feature = true }
 
@@ -104,6 +105,25 @@ cmd = "npm run watch & python maia_waterfall_nicegui/app.py"
 cwd = "packages/nicegui"
 depends-on = ["build-nicegui-js"]
 description = "Run NiceGUI app in live development mode"
+
+[feature.nice-vibes]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]
+
+[feature.nice-vibes.dependencies]
+python = "*"
+orjson = "*"
+
+[feature.nice-vibes.pypi-dependencies]
+nice-vibes = "*"
+
+[feature.nice-vibes.pypi-options.dependency-overrides]
+mcp = ">=1.0.0,<2"
+nicegui = "*"
+pillow = "*"
+
+[feature.nice-vibes.tasks.nice-vibes-mcp]
+cmd = "python -m nice_vibes.mcp"
+description = "Run nice-vibes MCP server"
 
 [feature.widget.dependencies]
 jupyterlab = "*"

@@ -11,14 +11,16 @@ use std::{
 use wasm_bindgen::prelude::*;
 
 mod average;
+mod connection;
 mod mqtt;
 mod resample;
 mod spectrum_client;
 mod throttle;
 mod websocket;
 use average::SpectrumAverage;
+use connection::ConnectionMonitor;
 use resample::resample_spectrum;
-use spectrum_client::{SpectrumClient, SpectrumHandler};
+use spectrum_client::{ConnectionState, SpectrumClient, SpectrumHandler, StateHandler};
 use throttle::{DEFAULT_REANCHOR_FRACTION, Throttle};
 
 fn colormap_from_string(colormap_str: &str) -> Result<Colormap, &str> {
@@ -61,6 +63,10 @@ struct Inner {
     // Shared with the client, so changing it takes effect on the next spectrum
     subchannel_idx: Rc<Cell<usize>>,
     state: RefCell<WaterfallState>,
+    // Whether the spectrum client is connected
+    spectrum_connected: Cell<bool>,
+    // Chooses which connection notices to show
+    connection: RefCell<ConnectionMonitor>,
 }
 
 /// Dispatches an event on the canvas, which is how the waterfall tells the
@@ -84,6 +90,29 @@ fn dispatch_event(
 impl Inner {
     fn dispatch_event(&self, name: &str, detail: impl Into<JsValue>) -> Result<(), JsValue> {
         dispatch_event(&self.canvas, name, detail)
+    }
+
+    /// Handles a change of the spectrum connection state: updates the state,
+    /// dispatches `SpectrumConnected` when it changes, and shows any notice.
+    ///
+    /// No `RefCell` borrow is held while dispatching.
+    fn on_spectrum_state(&self, state: ConnectionState) -> Result<(), JsValue> {
+        let connected = match state {
+            ConnectionState::Connected => Some(true),
+            ConnectionState::Disconnected => Some(false),
+            ConnectionState::Connecting => None,
+        };
+        // The borrow ends at the semicolon
+        let notice = self.connection.borrow_mut().on_state(state);
+        if let Some(connected) = connected {
+            if self.spectrum_connected.replace(connected) != connected {
+                self.dispatch_event("SpectrumConnected", connected)?;
+            }
+        }
+        if let Some((kind, message)) = notice {
+            notify(&self.canvas, kind, &message)?;
+        }
+        Ok(())
     }
 }
 
@@ -253,6 +282,12 @@ impl WaterfallJsAPI {
         Ok(())
     }
 
+    /// Whether the spectrum listener is connected. See `SpectrumConnected`.
+    #[wasm_bindgen(getter)]
+    pub fn spectrum_connected(&self) -> bool {
+        self.inner.spectrum_connected.get()
+    }
+
     #[wasm_bindgen(getter)]
     pub fn spectrum_url(&self) -> Option<String> {
         self.inner.state.borrow().spectrum_url.clone()
@@ -286,7 +321,8 @@ impl WaterfallJsAPI {
             return Ok(());
         }
 
-        // Drop (and thus close) any existing client before starting a new one
+        // Drop (and thus close) the existing client first. stop() detaches its
+        // handlers, so this does not report a disconnect.
         self.inner.spectrum_client.borrow_mut().take();
 
         // Set up spectrum handler function, which uses the waterfall like
@@ -320,22 +356,37 @@ impl WaterfallJsAPI {
             waterfall.put_waterfall_spectrum(&js_sys::Float32Array::from(&spectrum.samples[..]))
         });
 
-        let (client, url) = match value {
+        let weak_state = Rc::downgrade(&self.inner);
+        let on_state: StateHandler = Rc::new(move |state| {
+            if let Some(inner) = weak_state.upgrade() {
+                if let Err(e) = inner.on_spectrum_state(state) {
+                    web_sys::console::error_1(&e);
+                }
+            }
+        });
+
+        // Each arm gives the client (if any), the URL now in effect, and the
+        // result to return. The state is updated on every path, so it always
+        // matches the running client, even when the start fails.
+        let (client, url, result) = match value {
             Some(url) if url.starts_with("ws://") || url.starts_with("wss://") => {
-                (Some(websocket::start(url.clone(), handler)?), Some(url))
-            },
+                match websocket::start(url.clone(), handler, on_state) {
+                    Ok(client) => (Some(client), Some(url), Ok(())),
+                    Err(e) => (None, None, Err(e)),
+                }
+            }
             Some(url) if url.starts_with("mqtt://") || url.starts_with("mqtts://") => {
-                match mqtt::start(&url, Rc::clone(&self.inner.subchannel_idx), handler) {
-                    Ok(client) => (Some(client), Some(url)),
+                match mqtt::start(&url, Rc::clone(&self.inner.subchannel_idx), handler, on_state) {
+                    Ok(client) => (Some(client), Some(url), Ok(())),
                     Err(message) => {
                         web_sys::console::warn_1(
                             &format!("maia-waterfall: not starting client for {url}: {message}")
                                 .into(),
                         );
-                        (None, None)
+                        (None, None, Ok(()))
                     }
                 }
-            },
+            }
             Some(url) => {
                 web_sys::console::warn_1(
                     &format!(
@@ -343,14 +394,30 @@ impl WaterfallJsAPI {
                     )
                     .into(),
                 );
-                (None, None)
-            },
-            None => (None, None),
+                (None, None, Ok(()))
+            }
+            None => (None, None, Ok(())),
         };
         *self.inner.spectrum_client.borrow_mut() = client;
         self.inner.state.borrow_mut().spectrum_url = url.clone();
+        // The URL is new, so the monitor starts over. A `Connecting` from the
+        // start above produces no notice, so resetting after the start is safe.
+        self.inner
+            .connection
+            .borrow_mut()
+            .set_url(url.as_deref().unwrap_or(""));
+        if self.inner.spectrum_connected.replace(false) {
+            self.inner.dispatch_event("SpectrumConnected", false)?;
+        }
         self.inner.dispatch_event("SpectrumUrl", url)?;
-        Ok(())
+        result
+    }
+
+    /// Stops the spectrum listener without changing the URL and without
+    /// dispatching events. Call this when the waterfall is removed from the page.
+    #[wasm_bindgen]
+    pub fn stop_spectrum(&self) {
+        self.inner.spectrum_client.borrow_mut().take();
     }
 
     /// Which subchannel of a spectrum that has several is shown.
@@ -495,6 +562,8 @@ pub fn make_waterfall(
                 spectrum_url: None,
                 update_rate_hz: None,
             }),
+            spectrum_connected: Cell::new(false),
+            connection: RefCell::new(ConnectionMonitor::default()),
         }),
     })
 }
